@@ -13,41 +13,47 @@ Strict RFC 8259 JSON parser package for [Denim](https://github.com/denimlang).
 
 ```toml
 # package.toml
+[package]
+name = "example"
+version = "0.1.0"
+
 [deps]
 json = { path = "../json" }
 ```
 
 ```rust
+// src/main.den
 use json
-use std.mem
 
-// Owned tape + on-demand O(1) index (oom = "error" safe)
-doc := json.parse(src)?
-root := doc.root(src) or { return Err(json.Error.at(.UnexpectedEof, 0)) }
-idx := root.index_unique()?
-score := (root.pointer("/nested/score")? or { ... }).as_f64()?
+fn main() -> Result[void, json.Error] {
+    src := `{"name":"denim","version":1,"tags":["fast","safe"]}`
 
-// Self-contained owned Dom tree (insertion-ordered Map + list)
-dom := json.parse_dom(src)?
-
-// Zero-allocation tape under Alloc.none
-with Alloc = mem.none {
-    mut buf := [64]json.Node{}
-    n := json.parse_into(src, mut buf)?
-    v := json.tape_root(src, buf[0..n]) or { ... }
-    name := (v.get("name") or { ... }).as_str_view()?
-}
-
-// Zero-allocation streaming cursor
-with Alloc = mem.none {
-    mut r := json.Reader.new(src)
-    r.begin_object()?
-    for {
-        key := r.next_key()? or { break }
-        if key.equals("id") { id = r.read_i64()? } else { r.skip_value()? }
+    // Flat-tape parse + JSON Pointer lookup
+    doc := json.parse(src)?
+    if root := doc.root(src) {
+        if v := root.get("name") {
+            name := v.as_str()?
+            print("name: {name}")
+        }
+        if v := root.pointer("/tags/0")? {
+            tag := v.as_str()?
+            print("tag: {tag}")
+        }
     }
-    r.finish()?
+
+    // Self-contained owned DOM (insertion-ordered Map + list)
+    dom := json.parse_dom(src)?
+    print("fields: {dom.len()}")
+    return
 }
+```
+
+Output:
+
+```text
+name: denim
+tag: fast
+fields: 3
 ```
 
 ## Notes
