@@ -44,6 +44,9 @@ impl Value {
     }
 
     fn build_index(self, reject_duplicates: bool) -> Result[ObjectIndex, Error] {
+        if self.idx < 0 {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
         n := self.nodes[self.idx]
         if (n.tag & TAG_KIND_MASK) != TAG_OBJECT {
             return Err(Error.at(.TypeMismatch, int(n.start)))

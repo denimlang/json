@@ -1,6 +1,8 @@
 // Compact 16-byte flat-tape representation inspired by simdjson/yyjson.
 // Four nodes fit per 64-byte cache line with zero padding, and `next` enables O(1) subtree skipping.
 
+use std.fmt
+
 // Maximum input length supported by the 32-bit tape offsets (just under i32.MAX, portable across 32/64-bit).
 pub const MAX_TAPE_INPUT: int = 2_147_483_646
 
@@ -59,17 +61,18 @@ impl Node {
 // Pair with the original `src` via `doc.root(src)` to obtain a zero-copy `Value` cursor.
 pub struct Document {
     nodes: [..]Node
+    assert(nodes.len >= 1)
 }
 
 impl Document {
     // Number of tape nodes in this parsed document.
-    pub fn node_count(self) -> int >= 0 {
+    pub fn node_count(self) -> int >= 1 {
         return self.nodes.len
     }
 
-    // Returns the root `Value` bound to `src`, or `None` if the document is empty or `src` is too short.
-    pub fn root(self, src: []u8) -> Option[Value] {
-        return tape_root(src, self.nodes)
+    // Returns the root `Value` bound to `src`.
+    pub fn root(self, src: []u8) -> Value {
+        return Value{src: src, nodes: self.nodes, idx: 0}
     }
 
     // Exposes the underlying read-only node slice.
@@ -261,6 +264,9 @@ fn parse_core(
             if stack.depth == 0 {
                 if pos < src.len {
                     return Err(Error.at(.TrailingData, pos))
+                }
+                if nodes.len < 1 {
+                    return Err(Error.at(.UnexpectedEof, pos))
                 }
                 return Document{nodes: own nodes}
             }
@@ -570,10 +576,11 @@ fn parse_into_core(
 }
 
 // Zero-copy view handle pointing to a single JSON value inside a parsed flat tape.
+// `idx == -1` represents a missing value returned by null-propagating `.field()` / `.elem()` chains.
 pub struct Value {
     src: []u8
     nodes: []Node
-    idx: int in 0..nodes.len
+    idx: int in -1..nodes.len
 }
 
 // One key/value entry yielded by `Value.fields()`.
@@ -652,42 +659,74 @@ fn key_matches_node(src: []u8, n: Node, key: []u8) -> bool {
 }
 
 impl Value {
+    // False for missing values produced by `.field()` / `.elem()` chains; true for any present JSON value (including `null`).
+    pub fn exists(self) -> bool {
+        return self.idx >= 0
+    }
+
     pub fn kind(self) -> Kind {
+        if self.idx < 0 {
+            return .Null
+        }
         return self.nodes[self.idx].kind()
     }
 
     pub fn is_null(self) -> bool {
+        if self.idx < 0 {
+            return true
+        }
         return (self.nodes[self.idx].tag & TAG_KIND_MASK) == TAG_NULL
     }
 
     pub fn is_bool(self) -> bool {
+        if self.idx < 0 {
+            return false
+        }
         k := self.nodes[self.idx].tag & TAG_KIND_MASK
         return k == TAG_FALSE || k == TAG_TRUE
     }
 
     pub fn is_number(self) -> bool {
+        if self.idx < 0 {
+            return false
+        }
         return (self.nodes[self.idx].tag & TAG_KIND_MASK) == TAG_NUMBER
     }
 
     pub fn is_string(self) -> bool {
+        if self.idx < 0 {
+            return false
+        }
         return (self.nodes[self.idx].tag & TAG_KIND_MASK) == TAG_STRING
     }
 
     pub fn is_array(self) -> bool {
+        if self.idx < 0 {
+            return false
+        }
         return (self.nodes[self.idx].tag & TAG_KIND_MASK) == TAG_ARRAY
     }
 
     pub fn is_object(self) -> bool {
+        if self.idx < 0 {
+            return false
+        }
         return (self.nodes[self.idx].tag & TAG_KIND_MASK) == TAG_OBJECT
     }
 
     // Raw source bytes for this value (for strings: inner bytes without surrounding quotes).
     pub fn raw(self) -> []u8 {
+        if self.idx < 0 {
+            return self.src[0..0]
+        }
         return node_slice(self.src, self.nodes[self.idx])
     }
 
     // Full JSON source bytes for this value (including surrounding quotes for strings).
     pub fn raw_json(self) -> []u8 {
+        if self.idx < 0 {
+            return self.src[0..0]
+        }
         n := self.nodes[self.idx]
         s := int(n.start)
         e := int(n.end)
@@ -701,6 +740,9 @@ impl Value {
     }
 
     pub fn as_bool(self) -> Result[bool, Error] {
+        if self.idx < 0 {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
         n := self.nodes[self.idx]
         k := n.tag & TAG_KIND_MASK
         if k == TAG_TRUE {
@@ -713,6 +755,9 @@ impl Value {
     }
 
     pub fn as_i64(self) -> Result[i64, Error] {
+        if self.idx < 0 {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
         n := self.nodes[self.idx]
         if (n.tag & TAG_KIND_MASK) != TAG_NUMBER {
             return Err(Error.at(.TypeMismatch, int(n.start)))
@@ -724,6 +769,9 @@ impl Value {
     }
 
     pub fn as_u64(self) -> Result[u64, Error] {
+        if self.idx < 0 {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
         n := self.nodes[self.idx]
         if (n.tag & TAG_KIND_MASK) != TAG_NUMBER {
             return Err(Error.at(.TypeMismatch, int(n.start)))
@@ -735,6 +783,9 @@ impl Value {
     }
 
     pub fn as_f64(self) -> Result[f64, Error] {
+        if self.idx < 0 {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
         n := self.nodes[self.idx]
         if (n.tag & TAG_KIND_MASK) != TAG_NUMBER {
             return Err(Error.at(.TypeMismatch, int(n.start)))
@@ -744,6 +795,9 @@ impl Value {
 
     // Returns the zero-copy `RawString` handle for a JSON string value.
     pub fn as_raw_str(self) -> Result[RawString, Error] {
+        if self.idx < 0 {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
         n := self.nodes[self.idx]
         if (n.tag & TAG_KIND_MASK) != TAG_STRING {
             return Err(Error.at(.TypeMismatch, int(n.start)))
@@ -765,6 +819,9 @@ impl Value {
 
     // O(1) emptiness check for arrays and objects (false for scalars).
     pub fn is_empty(self) -> bool {
+        if self.idx < 0 {
+            return false
+        }
         n := self.nodes[self.idx]
         k := n.tag & TAG_KIND_MASK
         if k != TAG_ARRAY && k != TAG_OBJECT {
@@ -776,6 +833,9 @@ impl Value {
     // Number of elements (for Array) or key/value entries (for Object); 0 for scalars.
     // Advances by O(1) subtree skips rather than walking descendants.
     pub fn count(self) -> int >= 0 {
+        if self.idx < 0 {
+            return 0
+        }
         n := self.nodes[self.idx]
         k := n.tag & TAG_KIND_MASK
         end := int(n.next)
@@ -814,6 +874,9 @@ impl Value {
 
     // Returns the `index`-th element of an Array, or `None` if not an Array or out of range.
     pub fn at(self, index: int >= 0) -> Option[Value] {
+        if self.idx < 0 {
+            return None
+        }
         n := self.nodes[self.idx]
         if (n.tag & TAG_KIND_MASK) != TAG_ARRAY {
             return None
@@ -835,13 +898,28 @@ impl Value {
         return None
     }
 
+    // Null-propagating array element lookup for concise chaining (e.g. `root.field("items").elem(0)`).
+    // Returns a missing `Value` (`!v.exists()`, `v.is_null()`) if not an Array or out of range.
+    pub fn elem(self, index: int >= 0) -> Value {
+        return self.at(index) or Value{src: self.src, nodes: self.nodes, idx: -1}
+    }
+
     // Looks up `key` in an Object using O(1) subtree skips and zero-alloc key matching.
     // Returns the first matching field value, or `None` if not an Object or missing.
     pub fn get(self, key: string) -> Option[Value] {
         return self.get_bytes(key)
     }
 
+    // Null-propagating object field lookup for concise chaining (e.g. `root.field("user").field("name")`).
+    // Returns a missing `Value` (`!v.exists()`, `v.is_null()`) if not an Object or missing.
+    pub fn field(self, key: string) -> Value {
+        return self.get_bytes(key) or Value{src: self.src, nodes: self.nodes, idx: -1}
+    }
+
     fn get_bytes(self, key: []u8) -> Option[Value] {
+        if self.idx < 0 {
+            return None
+        }
         n := self.nodes[self.idx]
         if (n.tag & TAG_KIND_MASK) != TAG_OBJECT {
             return None
@@ -867,6 +945,9 @@ impl Value {
 
     // Returns a zero-allocation iterator over array elements (empty if not an Array).
     pub fn elements(self) -> ArrayIter {
+        if self.idx < 0 {
+            return ArrayIter{src: self.src, nodes: self.nodes, cur: 0, end: 0}
+        }
         n := self.nodes[self.idx]
         if (n.tag & TAG_KIND_MASK) != TAG_ARRAY {
             return ArrayIter{src: self.src, nodes: self.nodes, cur: 0, end: 0}
@@ -878,6 +959,9 @@ impl Value {
 
     // Returns a zero-allocation iterator over object fields (empty if not an Object).
     pub fn fields(self) -> ObjectIter {
+        if self.idx < 0 {
+            return ObjectIter{src: self.src, nodes: self.nodes, cur: 0, end: 0}
+        }
         n := self.nodes[self.idx]
         if (n.tag & TAG_KIND_MASK) != TAG_OBJECT {
             return ObjectIter{src: self.src, nodes: self.nodes, cur: 0, end: 0}
@@ -885,6 +969,26 @@ impl Value {
         end := int(n.next)
         end_clamped := if end > self.nodes.len then self.nodes.len else if end < 0 then 0 else end
         return ObjectIter{src: self.src, nodes: self.nodes, cur: self.idx + 1, end: end_clamped}
+    }
+
+    // Formats this value directly for `{val}` and `print(val)` with zero heap allocation.
+    // Strings print as unquoted UTF-8 (unescaped on the fly); all other values print their JSON text.
+    pub fn format(self, mut w: fmt.Writer) {
+        if self.idx < 0 {
+            w.write("null")
+            return
+        }
+        n := self.nodes[self.idx]
+        if (n.tag & TAG_KIND_MASK) == TAG_STRING {
+            raw := node_slice(self.src, n)
+            if !n.has_aux() {
+                w.write_bytes(raw)
+                return
+            }
+            write_unescaped(raw, mut w)
+            return
+        }
+        w.write_bytes(node_slice(self.src, n))
     }
 
     // Evaluates an RFC 6901 JSON Pointer (e.g. `"/users/0/name"`, `""` for self) with zero allocation.
@@ -938,6 +1042,9 @@ impl Value {
     }
 
     fn get_pointer_escaped(self, seg: []u8) -> Option[Value] {
+        if self.idx < 0 {
+            return None
+        }
         n := self.nodes[self.idx]
         if (n.tag & TAG_KIND_MASK) != TAG_OBJECT {
             return None

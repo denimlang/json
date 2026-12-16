@@ -2,6 +2,8 @@
 // Decoupled from the source buffer so callers can store, return, mutate, or clone parsed JSON freely.
 // Uses only fallible allocations (`try_push`, `try_set`, `try_reserve`), so it is safe under `oom = "error"`.
 
+use std.fmt
+
 pub enum Dom {
     Null
     Bool(value: bool)
@@ -21,13 +23,15 @@ pub fn parse_dom(src: []u8) -> Result[Dom, Error] {
 // Parses `src` into an owned `Dom` tree with a custom maximum nesting depth.
 pub fn parse_dom_with_depth(src: []u8, max_depth: int in 1..=DEFAULT_MAX_DEPTH) -> Result[Dom, Error] {
     doc := parse_with_depth(src, max_depth)?
-    root := doc.root(src) or { return Err(Error.at(.UnexpectedEof, 0)) }
-    return root.to_dom()
+    return doc.root(src).to_dom()
 }
 
 impl Value {
     // Materializes this tape `Value` subtree into an owned `Dom` tree.
     pub fn to_dom(self) -> Result[Dom, Error] {
+        if self.idx < 0 {
+            return .Null
+        }
         return node_to_dom(self.src, self.nodes, self.idx)
     }
 }
@@ -176,4 +180,88 @@ impl Dom {
             default: 0
         }
     }
+
+    // Formats this `Dom` value for `{dom}` and `print(dom)` with zero heap allocation.
+    // Strings print unquoted; arrays and objects serialize as compact JSON.
+    pub fn format(self, mut w: fmt.Writer) {
+        switch self {
+            case .Null:
+                w.write("null")
+            case .Bool(v):
+                w.write(if v then "true" else "false")
+            case .Int(v):
+                w.write("{v}")
+            case .UInt(v):
+                w.write("{v}")
+            case .Float(v):
+                w.write("{v}")
+            case .String(s):
+                w.write(s)
+            case .Array(items):
+                w.write_byte('[')
+                mut first := true
+                for item in items {
+                    if !first {
+                        w.write_byte(',')
+                    }
+                    first = false
+                    format_dom_nested(item, mut w)
+                }
+                w.write_byte(']')
+            case .Object(fields):
+                w.write_byte('{')
+                mut first := true
+                for k, v in fields {
+                    if !first {
+                        w.write_byte(',')
+                    }
+                    first = false
+                    write_json_quoted(k, mut w)
+                    w.write_byte(':')
+                    format_dom_nested(v, mut w)
+                }
+                w.write_byte('}')
+        }
+    }
+}
+
+fn format_dom_nested(d: Dom, mut w: fmt.Writer) {
+    switch d {
+        case .String(s):
+            write_json_quoted(s, mut w)
+        default:
+            d.format(mut w)
+    }
+}
+
+fn write_json_quoted(s: string, mut w: fmt.Writer) {
+    w.write_byte('"')
+    b := []u8(s)
+    mut i := 0
+    for i < b.len {
+        c := b[i]
+        switch c {
+            case '"': w.write(`\"`)
+            case '\\': w.write(`\\`)
+            case '\n': w.write(`\n`)
+            case '\r': w.write(`\r`)
+            case '\t': w.write(`\t`)
+            case 0x08: w.write(`\b`)
+            case 0x0C: w.write(`\f`)
+            default:
+                if c < 0x20 {
+                    w.write(`\u00`)
+                    w.write_byte(hex_char(c >> 4))
+                    w.write_byte(hex_char(c % 16))
+                } else {
+                    w.write_byte(c)
+                }
+        }
+        i += 1
+    }
+    w.write_byte('"')
+}
+
+fn hex_char(n: u8 in 0..=15) -> u8 {
+    return if n < 10 then '0' + n else 'a' + (n - 10)
 }

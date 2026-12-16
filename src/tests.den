@@ -153,7 +153,7 @@ test "rfc8259 strict rejections across validate, parse, and parse_into" {
 test "numbers boundary values i64, u64, f64" {
     src := `[0, -0, 9223372036854775807, -9223372036854775808, 18446744073709551615, 9223372036854775808, 18446744073709551616, 3.141592653589793, 1e-10, 1e400]`
     doc := parse(src)?
-    root := doc.root(src) or { panic("no root") }
+    root := doc.root(src)
     assert(root.count() == 10)
 
     v0 := root.at(0) or { panic("0") }
@@ -206,7 +206,7 @@ test "numbers boundary values i64, u64, f64" {
 test "strings escapes, utf8, and utf16 surrogate pairs" {
     src := `{"plain":"hello","esc":"a\"b\\c\/d\be\ff\ng\rh\ti","bmp":"\u0041\u00E9\u4E2D","emoji":"\uD83D\uDE00\uD834\uDD1E","utf8":"café 中 🚀","es\u0063_key":99}`
     doc := parse(src)?
-    root := doc.root(src) or { panic("no root") }
+    root := doc.root(src)
 
     plain := root.get("plain") or { panic("plain") }
     pv := plain.as_str_view()?
@@ -429,7 +429,7 @@ test "oom error handling and arena allocation" {
     mut sum := i64(0)
     with Alloc = arena.alloc() {
         doc := parse(src)?
-        root := doc.root(src) or { panic("root") }
+        root := doc.root(src)
         arr := root.get("a") or { panic("a") }
         mut elems := arr.elements()
         for e := elems.next() {
@@ -463,7 +463,7 @@ test "error line_col and formatting" {
 test "O(1) ObjectIndex with duplicate key handling and escaped keys" {
     src := `{"a": 1, "b": {"nested": [true, false]}, "es\u0063": "ok", "a": 42}`
     doc := parse(src)?
-    root := doc.root(src) or { panic("root") }
+    root := doc.root(src)
 
     idx := root.index()?
     assert(!idx.is_empty() && idx.len() == 3)
@@ -541,4 +541,37 @@ test "owned Dom tree with insertion-ordered Map, arrays, numbers, and OOM" {
     with Alloc = lim.alloc() {
         assert_err_kind(parse_dom(src), .OutOfMemory)
     }
+}
+
+test "null-propagating field/elem chaining and Value/Dom formatting" {
+    src := `{"service":"edge-gateway","port":8080,"greeting":"hi\nthere","regions":["us-west","eu-central"],"empty":null}`
+    doc := parse(src)?
+    root := doc.root(src)
+
+    svc := root.field("service")
+    port := root.field("port")
+    primary := root.field("regions").elem(0)
+    missing := root.field("nonexistent").field("deep").elem(5)
+    explicit_null := root.field("empty")
+
+    test assert(svc.exists() && !svc.is_null())
+    primary_view := primary.as_str_view()?
+    test assert(primary.exists() && primary_view == "us-west")
+    test assert(!missing.exists() && missing.is_null())
+    test assert(explicit_null.exists() && explicit_null.is_null())
+    assert_err_kind(missing.as_i64(), .TypeMismatch)
+
+    // Value.format prints unquoted UTF-8 strings and JSON text for scalars/containers
+    s1 := "{svc}:{port}@{primary}"
+    test assert(s1 == "edge-gateway:8080@us-west")
+    s2 := "{missing}"
+    test assert(s2 == "null")
+    greet := root.field("greeting")
+    s3 := "{greet}"
+    test assert(s3 == "hi\nthere")
+
+    // Dom.format works for scalars, arrays, and objects
+    dom := parse_dom(`{"ok":true,"n":42,"arr":["a\"b",null]}`)?
+    s4 := "{dom}"
+    test assert(s4 == `{"ok":true,"n":42,"arr":["a\"b",null]}`)
 }

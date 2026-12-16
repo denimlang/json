@@ -1,3 +1,4 @@
+use std.fmt
 use std.strings
 
 // Maximum nesting depth allowed by default (fits in a 16-word bitstack = 1024 levels).
@@ -513,4 +514,62 @@ fn unescaped_bytes_eq(raw: []u8, target: []u8) -> bool {
     }
 
     return t == target.len
+}
+
+// Writes an unescaped JSON string directly into `fmt.Writer` with zero allocation (used by `Value.format`).
+fn write_unescaped(raw: []u8, mut w: fmt.Writer) {
+    mut i := 0
+    for i < raw.len {
+        b := raw[i]
+        if b != '\\' {
+            w.write_byte(b)
+            i += 1
+            continue
+        }
+        if raw.len - i < 2 {
+            return
+        }
+        esc := raw[i + 1]
+        if esc == 'u' {
+            if raw.len - i < 6 {
+                return
+            }
+            u1 := parse_hex4(raw, i + 2) or _ { return }
+            i += 6
+            mut cp := u1
+            if u1 >= 0xD800 && u1 <= 0xDBFF {
+                if raw.len - i < 6 || raw[i] != '\\' || raw[i + 1] != 'u' {
+                    return
+                }
+                u2 := parse_hex4(raw, i + 2) or _ { return }
+                if u2 < 0xDC00 || u2 > 0xDFFF {
+                    return
+                }
+                i += 6
+                cp = 0x10000 + (u1 - 0xD800) * 1024 + (u2 - 0xDC00)
+            } else if u1 >= 0xDC00 && u1 <= 0xDFFF {
+                return
+            }
+            if cp <= 0x7F {
+                w.write_byte(u8(cp))
+            } else if cp <= 0x7FF {
+                w.write_byte(u8(0xC0 + (cp >> 6)))
+                w.write_byte(u8(0x80 + (cp % 64)))
+            } else if cp <= 0xFFFF {
+                w.write_byte(u8(0xE0 + (cp >> 12)))
+                w.write_byte(u8(0x80 + ((cp >> 6) % 64)))
+                w.write_byte(u8(0x80 + (cp % 64)))
+            } else if cp <= 0x10FFFF {
+                w.write_byte(u8(0xF0 + (cp >> 18)))
+                w.write_byte(u8(0x80 + ((cp >> 12) % 64)))
+                w.write_byte(u8(0x80 + ((cp >> 6) % 64)))
+                w.write_byte(u8(0x80 + (cp % 64)))
+            }
+        } else {
+            if decoded := decode_simple_escape(esc) {
+                w.write_byte(decoded)
+            }
+            i += 2
+        }
+    }
 }

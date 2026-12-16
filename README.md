@@ -6,7 +6,7 @@ Strict RFC 8259 JSON parser package for [Denim](https://github.com/denimlang).
 - **Four layers:**
   1. `validate` / `validate_with_depth` — zero-alloc iterative RFC 8259 + UTF-8 + surrogate validator.
   2. `Reader` — zero-alloc streaming pull cursor (`begin_object`, `next_key`, `begin_array`, `next_element`, `read_*`, `skip_value`, `finish`).
-  3. `parse` / `parse_into` — compact 16-byte flat-tape parser with O(1) subtree skips, `Value` navigation (`.get`, `.at`, `.elements`, `.fields`), zero-alloc RFC 6901 JSON Pointer (`.pointer`), and on-demand O(1) `ObjectIndex` (`.index()`, `.index_unique()`).
+  3. `parse` / `parse_into` — compact 16-byte flat-tape parser with O(1) subtree skips, `Value` navigation (`.field`, `.elem`, `.get`, `.at`, `.elements`, `.fields`), zero-alloc RFC 6901 JSON Pointer (`.pointer`), and on-demand O(1) `ObjectIndex` (`.index()`, `.index_unique()`).
   4. `parse_dom` / `val.to_dom()` — owned `Dom` tree backed by `[..]Dom` and insertion-ordered `Map[string, Dom]`.
 
 ## Usage
@@ -26,24 +26,18 @@ json = { path = "../json" }
 use json
 
 fn main() -> Result[void, json.Error] {
-    src := `{"name":"denim","version":1,"tags":["fast","safe"]}`
+    src := `{
+        "service": "edge-gateway",
+        "port": 8080,
+        "regions": ["us-west", "eu-central"]
+    }`
 
-    // Flat-tape parse + JSON Pointer lookup
     doc := json.parse(src)?
-    if root := doc.root(src) {
-        if v := root.get("name") {
-            name := v.as_str()?
-            print("name: {name}")
-        }
-        if v := root.pointer("/tags/0")? {
-            tag := v.as_str()?
-            print("tag: {tag}")
-        }
-    }
-
-    // Self-contained owned DOM (insertion-ordered Map + list)
-    dom := json.parse_dom(src)?
-    print("fields: {dom.len()}")
+    root := doc.root(src)
+    svc := root.field("service")
+    port := root.field("port").as_i64()?
+    primary := root.field("regions").elem(0)
+    print("{svc} listening on :{port} ({primary})")
     return
 }
 ```
@@ -51,9 +45,7 @@ fn main() -> Result[void, json.Error] {
 Output:
 
 ```text
-name: denim
-tag: fast
-fields: 3
+edge-gateway listening on :8080 (us-west)
 ```
 
 ## Notes

@@ -1,6 +1,6 @@
 # Language, Prover, and Stdlib Gaps
 
-Observed while building `pkgs/json` on Denim `0.2.4` (`denim report`: **1,408 / 1,431 checks proved**, only **17** unproved checks in library code + 6 test-helper panics, and **0** unproved checks in hot parsing/scanning/query loops).
+Observed while building `pkgs/json` on Denim `0.2.4` (`denim report`: **1,488 / 1,511 checks proved**, only **17** unproved checks in library code + 6 test-helper panics, and **0** unproved checks in hot parsing/scanning/query loops).
 
 ---
 
@@ -26,9 +26,9 @@ To push beyond scalar C speed (~1.2–1.5 GB/s) into simdjson/yyjson territory (
 17 checks remain at runtime across library code (all outside the hot parse/validate loops):
 
 - **Slice-element struct copies drop field type rules (8 checks):**
-  `Node.start` is declared `i32 >= 0` (`src/tape.den`), yet reading `n := self.nodes[self.idx]` and passing `int(n.start)` to `Error.at` drops `>= 0` in `Value.as_bool`, `as_i64`, `as_u64`, `as_f64`, `as_raw_str` (`src/tape.den:712–749`), `Value.build_index` (`src/index.den:49,55`), and `node_to_dom` (`src/dom.den:82`). The same drop required a redundant `ks >= 0` guard in `ObjectIter.next`.
+  `Node.start` is declared `i32 >= 0` (`src/tape.den`), yet reading `n := self.nodes[self.idx]` and passing `int(n.start)` to `Error.at` drops `>= 0` in `Value.as_bool`, `as_i64`, `as_u64`, `as_f64`, `as_raw_str` (`src/tape.den:754–803`), `Value.build_index` (`src/index.den:52,58`), and `node_to_dom` (`src/dom.den:86`). The same drop required a redundant `ks >= 0` guard in `ObjectIter.next`.
 - **`Map.len >= 0` is not known to the prover (2 checks):**
-  Unlike `[..]T.len`, reading `self.entries.len` in `ObjectIndex.len` (`src/index.den:12`) and `fields.len` in `Dom.len` (`src/dom.den:173`) does not prove `result >= 0`, even though `Map.len` is documented as `int >= 0`.
+  Unlike `[..]T.len`, reading `self.entries.len` in `ObjectIndex.len` (`src/index.den:12`) and `fields.len` in `Dom.len` (`src/dom.den:177`) does not prove `result >= 0`, even though `Map.len` is documented as `int >= 0`.
 - **Field-disjoint `mut` writes wipe unrelated struct invariants (4 checks, K2):**
   In `Reader.begin_object` and `Reader.begin_array` (`src/reader.den`), mutating `self.seen[word]` invalidates prover facts on `self.max_depth in 1..=1024`, re-checking the `max_depth` invariant on exit. Similarly, calling `self.skip_space()` (which only updates `self.pos`) wiped `self.stack.depth > 0` in `next_key`/`next_element` until `d` was bound before skipping whitespace.
 - **Loop-coupled monotonic counter bounds (2 checks):**
@@ -46,6 +46,14 @@ To push beyond scalar C speed (~1.2–1.5 GB/s) into simdjson/yyjson territory (
 
 ## 3. Language & Type-System Gaps
 
+- **No `[]` index operator overloading on user types:**
+  Callers write `root.field("regions").elem(0)` instead of `root["regions"][0]`. Adding user-defined index operators (or read-only index concepts) would make untyped JSON navigation dramatically terser.
+- **No `Ptr[T]` / returning borrowed non-Copy values from `self`:**
+  Owned `Dom` (`Map[string, Dom]` + `[..]Dom`) cannot expose zero-copy `dom.get("key") -> Option[Ptr[Dom]]` because `Ptr[T]` is not built yet and returning a borrowed non-Copy field from `self` is refused. That is why ergonomic zero-copy chaining (`field`/`elem`) lives on the flat-tape `Value` view (and why `Document` stays decoupled from `src`, requiring `doc.root(src)`).
+- **No string literals or `?` inside `"{...}"` interpolation:**
+  You cannot write `print("{root.field(\"service\")}")` or `print("{v.as_i64()?}")`, so queried fields must be bound to locals on the lines above.
+- **No `Option` -> `Result` bridge on `?` (or `.ok_or(...)`):**
+  Inside a `Result`-returning function, chaining `Option`-returning lookups (`root.get("a")?.at(0)?`) fails to compile, which pushed us to add null-propagating `.field()` / `.elem()` methods alongside `.get()` / `.at()`.
 - **`Map` requires owned keys (no zero-copy / custom-hash lookup keys):**
   Insertion-ordered `Map[K, V]` landed and now powers `ObjectIndex` (`src/index.den`) and owned `Dom` (`src/dom.den`), both `oom = "error"` safe via `try_set`/`try_reserve`. However, `Map.try_set(own k, own v)` requires cloning each unescaped key into an owned `string`, because `Map` cannot store borrowed `[]u8` slices or take a custom hash/equality comparator over `{start, end}` tape offsets. Building a zero-copy O(1) index over a flat tape still requires either borrowed-view keys or custom hash/eq concepts.
 - **User-defined structs cannot implement `for x in ...`:**

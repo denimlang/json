@@ -4,7 +4,7 @@ toolchain = "denim 0.2.4"
 [[package]]
 name = "json"
 version = "0.1.0"
-hash = "fnv1a:00ed16a11aba98a1e703be3ee63b7b39"
+hash = "fnv1a:7f2212edf3ea177fe54dcbfe5df4db91"
 caps = []
 
 [package.pub_fn_allocs]
@@ -17,6 +17,7 @@ caps = []
 "Dom.as_i64" = false
 "Dom.as_str" = false
 "Dom.as_u64" = false
+"Dom.format" = false
 "Dom.is_null" = false
 "Dom.len" = false
 "Error.at" = false
@@ -59,8 +60,12 @@ caps = []
 "Value.as_u64" = false
 "Value.at" = false
 "Value.count" = false
+"Value.elem" = false
 "Value.elements" = false
+"Value.exists" = false
+"Value.field" = false
 "Value.fields" = false
+"Value.format" = false
 "Value.get" = false
 "Value.index" = true
 "Value.index_unique" = true
