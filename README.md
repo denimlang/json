@@ -17,7 +17,7 @@ Strict RFC 8259 JSON parser package for [Denim](https://github.com/denimlang).
 json = { path = "../json" }
 ```
 
-```denim
+```rust
 use json
 use std.mem
 
