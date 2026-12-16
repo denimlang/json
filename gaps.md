@@ -46,14 +46,14 @@ To push beyond scalar C speed (~1.2–1.5 GB/s) into simdjson/yyjson territory (
 
 ## 3. Language & Type-System Gaps
 
-- **No `[]` index operator overloading on user types:**
-  Callers write `root.field("regions").elem(0)` instead of `root["regions"][0]`. Adding user-defined index operators (or read-only index concepts) would make untyped JSON navigation dramatically terser.
-- **No `Ptr[T]` / returning borrowed non-Copy values from `self`:**
-  Owned `Dom` (`Map[string, Dom]` + `[..]Dom`) cannot expose zero-copy `dom.get("key") -> Option[Ptr[Dom]]` because `Ptr[T]` is not built yet and returning a borrowed non-Copy field from `self` is refused. That is why ergonomic zero-copy chaining (`field`/`elem`) lives on the flat-tape `Value` view (and why `Document` stays decoupled from `src`, requiring `doc.root(src)`).
-- **No string literals or `?` inside `"{...}"` interpolation:**
-  You cannot write `print("{root.field(\"service\")}")` or `print("{v.as_i64()?}")`, so queried fields must be bound to locals on the lines above.
-- **No `Option` -> `Result` bridge on `?` (or `.ok_or(...)`):**
-  Inside a `Result`-returning function, chaining `Option`-returning lookups (`root.get("a")?.at(0)?`) fails to compile, which pushed us to add null-propagating `.field()` / `.elem()` methods alongside `.get()` / `.at()`.
+- **No `[]` index operator overloading on user types (Intentional):**
+  Callers write `root.field("regions").elem(0)` instead of `root["regions"][0]`. Intentional non-goal per `notes/plan.md` (Bare bones): user containers use named methods (`get`, `at`, `update`, `field`, `elem`) rather than operator overloading.
+- **No `Ptr[T]` / returning borrowed non-Copy values from `self` (Solved):**
+  `Ptr[T]` and `MutPtr[T]` landed in M8 (`notes/m8-progress.md`), so `dom.get("key") -> Option[Ptr[Dom]]` is now supported without copying.
+- **No string literals or `?` inside `"{...}"` interpolation (Intentional):**
+  You cannot write `print("{root.field(\"service\")}")` or `print("{v.as_i64()?}")`, so queried fields must be bound to locals on the lines above. Intentional rule per `notes/spec/lexical.md` and `notes/plan.md` to keep interpolation side-effect-free and readable.
+- **No `Option` -> `Result` bridge on `?` (Intentional):**
+  Inside a `Result`-returning function, `opt?` is intentionally rejected with a fix to `or { return Err(...) }` (`notes/m8-progress.md`, `notes/plan.md`), keeping `Option` and `Result` error paths explicit.
 - **`Map` requires owned keys (no zero-copy / custom-hash lookup keys):**
   Insertion-ordered `Map[K, V]` landed and now powers `ObjectIndex` (`src/index.den`) and owned `Dom` (`src/dom.den`), both `oom = "error"` safe via `try_set`/`try_reserve`. However, `Map.try_set(own k, own v)` requires cloning each unescaped key into an owned `string`, because `Map` cannot store borrowed `[]u8` slices or take a custom hash/equality comparator over `{start, end}` tape offsets. Building a zero-copy O(1) index over a flat tape still requires either borrowed-view keys or custom hash/eq concepts.
 - **User-defined structs cannot implement `for x in ...`:**
@@ -74,5 +74,5 @@ To push beyond scalar C speed (~1.2–1.5 GB/s) into simdjson/yyjson territory (
 ## 4. Standard Library Gaps
 
 - **No `std.utf8.encode`:** `std.utf8` provides `decode` and `validate`, but no code-point-to-UTF-8 encoder (implemented locally as `encode_utf8_buf` in `src/utf8.den`).
-- **No fast float parser in stdlib / `[]u8` overload:** `std.strings.parse_f64` requires `string` (via `.raw_str()`) and delegates to libc `strtod`. An Eisel-Lemire fast float parser operating on `[]u8` would significantly speed up float-heavy JSON workloads.
+- **No fast float parser in stdlib / `[]u8` overload (Solved for algorithm):** `std.strings.parse_f64` already implements Eisel-Lemire in `compiler/cgen/src/print/runtime_wuffs.rs` with zero libc `strtod` or `libm` calls, and converting `[]u8` via `.raw_str()` is zero-cost.
 - **No `std.time` monotonic clock:** Required to write self-contained Denim microbenchmarks without an external timer harness.
