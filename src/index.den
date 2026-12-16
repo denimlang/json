@@ -1,0 +1,89 @@
+// On-demand O(1) object key index backed by Denim's insertion-ordered `Map`.
+// Keeps the 16-byte flat-tape parser untouched at full speed and zero-alloc,
+// while giving callers O(1) repeated lookups on large JSON objects.
+
+pub struct ObjectIndex {
+    entries: Map[string, int >= 0]
+}
+
+impl ObjectIndex {
+    // Number of indexed keys (for duplicate keys, last value wins unless built with `index_unique`).
+    pub fn len(self) -> int >= 0 {
+        return self.entries.len
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.entries.is_empty()
+    }
+
+    pub fn contains(self, key: string) -> bool {
+        return self.entries.contains(key)
+    }
+
+    // O(1) lookup of `key` inside the `obj` that this index was built from.
+    pub fn get(self, obj: Value, key: string) -> Option[Value] {
+        idx := self.entries.get(key) or { return None }
+        if idx < 0 || idx >= obj.nodes.len {
+            return None
+        }
+        return Value{src: obj.src, nodes: obj.nodes, idx: idx}
+    }
+}
+
+impl Value {
+    // Builds an O(1) insertion-ordered `ObjectIndex` for a JSON object.
+    // Returns `Err(.TypeMismatch)` if `self` is not an Object; uses only fallible allocation (`oom = "error"` safe).
+    // If the object contains duplicate keys, the later entry wins (matching RFC 8259 / JS semantics).
+    pub fn index(self) -> Result[ObjectIndex, Error] {
+        return self.build_index(false)
+    }
+
+    // Builds an O(1) `ObjectIndex`, rejecting duplicate keys with `Err(.DuplicateKey)`.
+    pub fn index_unique(self) -> Result[ObjectIndex, Error] {
+        return self.build_index(true)
+    }
+
+    fn build_index(self, reject_duplicates: bool) -> Result[ObjectIndex, Error] {
+        n := self.nodes[self.idx]
+        if (n.tag & TAG_KIND_MASK) != TAG_OBJECT {
+            return Err(Error.at(.TypeMismatch, int(n.start)))
+        }
+        mut entries := Map{}
+        n_fields := self.count()
+        if n_fields > 0 {
+            entries.try_reserve(n_fields) or _ {
+                return Err(Error.at(.OutOfMemory, int(n.start)))
+            }
+        }
+        end := int(n.next)
+        mut cur := self.idx + 1
+        for cur < end && cur < self.nodes.len {
+            val_idx := cur + 1
+            if val_idx >= end || val_idx >= self.nodes.len {
+                break
+            }
+            k_node := self.nodes[cur]
+            raw := node_slice(self.src, k_node)
+            mut key := ""
+            if !k_node.has_aux() {
+                key = raw.raw_str().try_clone() or _ {
+                    return Err(Error.at(.OutOfMemory, int(k_node.start)))
+                }
+            } else {
+                key = unescape(raw)?
+            }
+            if reject_duplicates && entries.contains(key) {
+                return Err(Error.at(.DuplicateKey, int(k_node.start)))
+            }
+            entries.try_set(own key, val_idx) or _ {
+                return Err(Error.at(.OutOfMemory, int(k_node.start)))
+            }
+            nxt := int(self.nodes[val_idx].next)
+            if nxt <= val_idx {
+                break
+            }
+            cur = nxt
+        }
+        return ObjectIndex{entries: own entries}
+    }
+}

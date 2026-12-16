@@ -1,0 +1,209 @@
+use std.math
+use std.strings
+
+// Result of scanning a strict RFC 8259 JSON number starting at `start`.
+struct NumberScan {
+    end: int >= 0
+    is_float: bool
+}
+
+fn is_digit(b: u8) -> bool {
+    return b >= '0' && b <= '9'
+}
+
+// Scans and strictly validates an RFC 8259 JSON number at `src[start..]`.
+fn scan_number(src: []u8, start: int in 0..src.len) -> Result[NumberScan, Error] {
+    mut p := start
+    if src[p] == '-' {
+        p += 1
+        if p >= src.len {
+            return Err(Error.at(.InvalidNumber, start))
+        }
+    }
+
+    // Integer part: either "0" or [1-9][0-9]*
+    if src[p] == '0' {
+        p += 1
+    } else if src[p] >= '1' && src[p] <= '9' {
+        p += 1
+        for p < src.len && is_digit(src[p]) {
+            p += 1
+        }
+    } else {
+        return Err(Error.at(.InvalidNumber, start))
+    }
+
+    mut is_float := false
+
+    // Optional fractional part: "." [0-9]+
+    if p < src.len && src[p] == '.' {
+        is_float = true
+        p += 1
+        if p >= src.len || !is_digit(src[p]) {
+            return Err(Error.at(.InvalidNumber, p))
+        }
+        p += 1
+        for p < src.len && is_digit(src[p]) {
+            p += 1
+        }
+    }
+
+    // Optional exponent part: ("e" | "E") ["+" | "-"] [0-9]+
+    if p < src.len && (src[p] == 'e' || src[p] == 'E') {
+        is_float = true
+        p += 1
+        if p < src.len && (src[p] == '+' || src[p] == '-') {
+            p += 1
+        }
+        if p >= src.len || !is_digit(src[p]) {
+            return Err(Error.at(.InvalidNumber, p))
+        }
+        p += 1
+        for p < src.len && is_digit(src[p]) {
+            p += 1
+        }
+    }
+
+    return NumberScan{end: p, is_float: is_float}
+}
+
+// Parses a validated RFC 8259 integer slice into an exact `i64`.
+// Rejects fractional/exponent numbers with `TypeMismatch` and out-of-range integers with `NumberOverflow`.
+pub fn parse_i64(raw: []u8) -> Result[i64, Error] {
+    if raw.len == 0 {
+        return Err(Error.at(.InvalidNumber, 0))
+    }
+    mut neg := false
+    mut i := 0
+    if raw[0] == '-' {
+        neg = true
+        i = 1
+        if i >= raw.len {
+            return Err(Error.at(.InvalidNumber, 0))
+        }
+    }
+    if raw[i] == '0' && i + 1 < raw.len && is_digit(raw[i + 1]) {
+        return Err(Error.at(.InvalidNumber, i))
+    }
+
+    mut acc := 0
+    for i < raw.len {
+        b := raw[i]
+        if b == '.' || b == 'e' || b == 'E' {
+            return Err(Error.at(.TypeMismatch, i))
+        }
+        if !is_digit(b) {
+            return Err(Error.at(.InvalidNumber, i))
+        }
+        d := i64(b - '0')
+        acc = math.checked_mul(acc, i64(10)) or {
+            return Err(Error.at(.NumberOverflow, 0))
+        }
+        if neg {
+            acc = math.checked_sub(acc, d) or {
+                return Err(Error.at(.NumberOverflow, 0))
+            }
+        } else {
+            acc = math.checked_add(acc, d) or {
+                return Err(Error.at(.NumberOverflow, 0))
+            }
+        }
+        i += 1
+    }
+    return acc
+}
+
+// Parses a validated RFC 8259 non-negative integer slice into an exact `u64`.
+pub fn parse_u64(raw: []u8) -> Result[u64, Error] {
+    if raw.len == 0 {
+        return Err(Error.at(.InvalidNumber, 0))
+    }
+    if raw[0] == '-' {
+        return Err(Error.at(.NumberOverflow, 0))
+    }
+    if raw[0] == '0' && raw.len > 1 && is_digit(raw[1]) {
+        return Err(Error.at(.InvalidNumber, 0))
+    }
+
+    mut acc := 0
+    mut i := 0
+    for i < raw.len {
+        b := raw[i]
+        if b == '.' || b == 'e' || b == 'E' {
+            return Err(Error.at(.TypeMismatch, i))
+        }
+        if !is_digit(b) {
+            return Err(Error.at(.InvalidNumber, i))
+        }
+        d := u64(b - '0')
+        acc = math.checked_mul(acc, u64(10)) or {
+            return Err(Error.at(.NumberOverflow, 0))
+        }
+        acc = math.checked_add(acc, d) or {
+            return Err(Error.at(.NumberOverflow, 0))
+        }
+        i += 1
+    }
+    return acc
+}
+
+// Strictly validates and parses an RFC 8259 JSON number slice into an exact IEEE 754 `f64`.
+pub fn parse_f64(raw: []u8) -> Result[f64, Error] {
+    if raw.len == 0 {
+        return Err(Error.at(.InvalidNumber, 0))
+    }
+    ns := scan_number(raw, 0)?
+    if ns.end != raw.len {
+        return Err(Error.at(.InvalidNumber, ns.end))
+    }
+    return parse_f64_valid(raw)
+}
+
+// Fast-path f64 parser for slices already validated by `scan_number`.
+fn parse_f64_valid(raw: []u8) -> Result[f64, Error] {
+    if raw.len == 0 {
+        return Err(Error.at(.InvalidNumber, 0))
+    }
+    // Fast path for short integer literals (exact in IEEE 754 f64 up to 2^53).
+    mut neg := false
+    mut i := 0
+    if raw[0] == '-' {
+        neg = true
+        i = 1
+    }
+    digit_count := raw.len - i
+    if digit_count >= 1 && digit_count <= 15 {
+        if !(raw[i] == '0' && digit_count > 1) {
+            // Up to 15 decimal digits fits strictly below 10^15 < 2^50 < 2^64.
+            mut acc := w64(0)
+            mut pure_int := true
+            mut k := i
+            for k < raw.len {
+                b := raw[k]
+                if !is_digit(b) {
+                    pure_int = false
+                    break
+                }
+                acc = acc * 10 + w64(b - '0')
+                k += 1
+            }
+            if pure_int {
+                f := f64(u64(acc))
+                return if neg then -f else f
+            }
+        }
+    }
+
+    v := strings.parse_f64(raw.raw_str()) or e {
+        switch e {
+            case .Overflow:
+                return Err(Error.at(.NumberOverflow, 0))
+            default:
+                return Err(Error.at(.InvalidNumber, 0))
+        }
+    }
+    if !v.is_finite() {
+        return Err(Error.at(.NumberOverflow, 0))
+    }
+    return v
+}

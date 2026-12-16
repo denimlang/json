@@ -1,0 +1,179 @@
+// Self-contained owned JSON DOM tree backed by `[..]Dom` and insertion-ordered `Map[string, Dom]`.
+// Decoupled from the source buffer so callers can store, return, mutate, or clone parsed JSON freely.
+// Uses only fallible allocations (`try_push`, `try_set`, `try_reserve`), so it is safe under `oom = "error"`.
+
+pub enum Dom {
+    Null
+    Bool(value: bool)
+    Int(value: i64)
+    UInt(value: u64)
+    Float(value: f64)
+    String(value: string)
+    Array(items: [..]Dom)
+    Object(fields: Map[string, Dom])
+}
+
+// Parses `src` into an owned `Dom` tree with default max depth (1024).
+pub fn parse_dom(src: []u8) -> Result[Dom, Error] {
+    return parse_dom_with_depth(src, DEFAULT_MAX_DEPTH)
+}
+
+// Parses `src` into an owned `Dom` tree with a custom maximum nesting depth.
+pub fn parse_dom_with_depth(src: []u8, max_depth: int in 1..=DEFAULT_MAX_DEPTH) -> Result[Dom, Error] {
+    doc := parse_with_depth(src, max_depth)?
+    root := doc.root(src) or { return Err(Error.at(.UnexpectedEof, 0)) }
+    return root.to_dom()
+}
+
+impl Value {
+    // Materializes this tape `Value` subtree into an owned `Dom` tree.
+    pub fn to_dom(self) -> Result[Dom, Error] {
+        return node_to_dom(self.src, self.nodes, self.idx)
+    }
+}
+
+fn node_to_dom(src: []u8, nodes: []Node, idx: int in 0..nodes.len) -> Result[Dom, Error] {
+    n := nodes[idx]
+    k := n.tag & TAG_KIND_MASK
+    if k == TAG_NULL {
+        return .Null
+    }
+    if k == TAG_FALSE {
+        return .Bool(false)
+    }
+    if k == TAG_TRUE {
+        return .Bool(true)
+    }
+    if k == TAG_NUMBER {
+        raw := node_slice(src, n)
+        if !n.has_aux() {
+            switch parse_i64(raw) {
+                case Ok(i):
+                    return .Int(i)
+                case Err(_):
+            }
+            switch parse_u64(raw) {
+                case Ok(u):
+                    return .UInt(u)
+                case Err(_):
+            }
+        }
+        f := parse_f64_valid(raw)?
+        return .Float(f)
+    }
+    if k == TAG_STRING {
+        raw := node_slice(src, n)
+        if !n.has_aux() {
+            s := raw.raw_str().try_clone() or _ {
+                return Err(Error.at(.OutOfMemory, int(n.start)))
+            }
+            return .String(own s)
+        }
+        s := unescape(raw)?
+        return .String(own s)
+    }
+    if k == TAG_ARRAY {
+        mut items := list()
+        end := int(n.next)
+        mut cur := idx + 1
+        for cur < end && cur < nodes.len {
+            elem := node_to_dom(src, nodes, cur)?
+            items.try_push(own elem) or _ {
+                return Err(Error.at(.OutOfMemory, int(n.start)))
+            }
+            nxt := int(nodes[cur].next)
+            if nxt <= cur {
+                break
+            }
+            cur = nxt
+        }
+        return .Array(own items)
+    }
+    if k == TAG_OBJECT {
+        mut fields := Map{}
+        end := int(n.next)
+        mut cur := idx + 1
+        for cur < end && cur < nodes.len {
+            val_idx := cur + 1
+            if val_idx >= end || val_idx >= nodes.len {
+                break
+            }
+            k_node := nodes[cur]
+            k_raw := node_slice(src, k_node)
+            mut key := ""
+            if !k_node.has_aux() {
+                key = k_raw.raw_str().try_clone() or _ {
+                    return Err(Error.at(.OutOfMemory, int(k_node.start)))
+                }
+            } else {
+                key = unescape(k_raw)?
+            }
+            val := node_to_dom(src, nodes, val_idx)?
+            fields.try_set(own key, own val) or _ {
+                return Err(Error.at(.OutOfMemory, int(k_node.start)))
+            }
+            nxt := int(nodes[val_idx].next)
+            if nxt <= val_idx {
+                break
+            }
+            cur = nxt
+        }
+        return .Object(own fields)
+    }
+    return .Null
+}
+
+impl Dom {
+    pub fn is_null(self) -> bool {
+        return switch self {
+            case .Null: true
+            default: false
+        }
+    }
+
+    pub fn as_bool(self) -> Option[bool] {
+        return switch self {
+            case .Bool(v): v
+            default: None
+        }
+    }
+
+    pub fn as_i64(self) -> Option[i64] {
+        return switch self {
+            case .Int(v): v
+            default: None
+        }
+    }
+
+    pub fn as_u64(self) -> Option[u64] {
+        return switch self {
+            case .UInt(v): v
+            case .Int(v): if v >= 0 then u64(v) else None
+            default: None
+        }
+    }
+
+    pub fn as_f64(self) -> Option[f64] {
+        return switch self {
+            case .Float(v): v
+            case .Int(v): f64(v)
+            case .UInt(v): f64(v)
+            default: None
+        }
+    }
+
+    pub fn as_str(self) -> Option[string] {
+        return switch self {
+            case .String(s): s
+            default: None
+        }
+    }
+
+    pub fn len(self) -> int >= 0 {
+        return switch self {
+            case .Array(items): items.len
+            case .Object(fields): fields.len
+            default: 0
+        }
+    }
+}

@@ -1,0 +1,203 @@
+// Iterative 1024-level container bitstack (16 x u64 = 128 bytes on the stack).
+// Bit `d` is 1 for Object, 0 for Array.
+struct DepthStack {
+    bits: [16]w64
+    depth: int in 0..=DEFAULT_MAX_DEPTH
+}
+
+impl DepthStack {
+    fn new() -> DepthStack {
+        return DepthStack{bits: [16]w64{}, depth: 0}
+    }
+
+    fn push(mut self, is_object: bool, max_depth: int in 1..=DEFAULT_MAX_DEPTH, offset: int >= 0) -> Result[void, Error] {
+        if self.depth >= max_depth {
+            return Err(Error.at(.DepthLimit, offset))
+        }
+        d := self.depth
+        word := d >> 6
+        shift := w64(d % 64)
+        bit := w64(1) << shift
+        if is_object {
+            self.bits[word] = self.bits[word] | bit
+        } else {
+            self.bits[word] = self.bits[word] & (~bit)
+        }
+        self.depth = d + 1
+        return
+    }
+
+    fn top_is_object(self) -> bool {
+        if self.depth <= 0 {
+            return false
+        }
+        d := self.depth - 1
+        word := d >> 6
+        shift := w64(d % 64)
+        bit := w64(1) << shift
+        return (self.bits[word] & bit) != 0
+    }
+
+    fn pop(mut self) {
+        if self.depth > 0 {
+            self.depth -= 1
+        }
+    }
+}
+
+// Matches a 4-byte or 5-byte JSON literal (`true`, `false`, `null`) at `pos`.
+fn match_literal(src: []u8, pos: int in 0..src.len) -> Result[int in pos..=src.len, Error] {
+    c := src[pos]
+    if c == 't' {
+        if src.len - pos < 4 || src[pos + 1] != 'r' || src[pos + 2] != 'u' || src[pos + 3] != 'e' {
+            return Err(Error.at(.InvalidLiteral, pos))
+        }
+        return pos + 4
+    }
+    if c == 'f' {
+        if src.len - pos < 5 || src[pos + 1] != 'a' || src[pos + 2] != 'l' || src[pos + 3] != 's' || src[pos + 4] != 'e' {
+            return Err(Error.at(.InvalidLiteral, pos))
+        }
+        return pos + 5
+    }
+    if c == 'n' {
+        if src.len - pos < 4 || src[pos + 1] != 'u' || src[pos + 2] != 'l' || src[pos + 3] != 'l' {
+            return Err(Error.at(.InvalidLiteral, pos))
+        }
+        return pos + 4
+    }
+    return Err(Error.at(.UnexpectedByte, pos))
+}
+
+// Strictly validates `src` as a single RFC 8259 JSON value with default depth limit (1024).
+// Zero heap allocation and zero call-stack recursion; safe under `with Alloc = mem.none`.
+pub fn validate(src: []u8) -> Result[void, Error] {
+    return validate_with_depth(src, DEFAULT_MAX_DEPTH)
+}
+
+// Strictly validates `src` as a single RFC 8259 JSON value with a custom maximum nesting depth.
+pub fn validate_with_depth(src: []u8, max_depth: int in 1..=DEFAULT_MAX_DEPTH) -> Result[void, Error] {
+    mut stack := DepthStack.new()
+    mut pos := skip_ws(src, 0)
+    if pos >= src.len {
+        return Err(Error.at(.UnexpectedEof, pos))
+    }
+
+    for {
+        // Expect a JSON value at `src[pos]`.
+        if pos >= src.len {
+            return Err(Error.at(.UnexpectedEof, pos))
+        }
+        c := src[pos]
+        if c == '{' {
+            stack.push(true, max_depth, pos)?
+            pos = skip_ws(src, pos + 1)
+            if pos >= src.len {
+                return Err(Error.at(.UnexpectedEof, pos))
+            }
+            if src[pos] == '}' {
+                pos += 1
+                stack.pop()
+            } else {
+                if src[pos] != '"' {
+                    return Err(Error.at(.UnexpectedByte, pos))
+                }
+                ks := scan_string(src, pos)?
+                if ks.end_quote >= src.len {
+                    return Err(Error.at(.UnexpectedEof, pos))
+                }
+                pos = skip_ws(src, ks.end_quote + 1)
+                if pos >= src.len {
+                    return Err(Error.at(.UnexpectedEof, pos))
+                }
+                if src[pos] != ':' {
+                    return Err(Error.at(.UnexpectedByte, pos))
+                }
+                pos = skip_ws(src, pos + 1)
+                continue
+            }
+        } else if c == '[' {
+            stack.push(false, max_depth, pos)?
+            pos = skip_ws(src, pos + 1)
+            if pos >= src.len {
+                return Err(Error.at(.UnexpectedEof, pos))
+            }
+            if src[pos] == ']' {
+                pos += 1
+                stack.pop()
+            } else {
+                continue
+            }
+        } else if c == '"' {
+            ss := scan_string(src, pos)?
+            if ss.end_quote >= src.len {
+                return Err(Error.at(.UnexpectedEof, pos))
+            }
+            pos = ss.end_quote + 1
+        } else if c == '-' || (c >= '0' && c <= '9') {
+            ns := scan_number(src, pos)?
+            if ns.end > src.len {
+                return Err(Error.at(.InvalidNumber, pos))
+            }
+            pos = ns.end
+        } else if c == 't' || c == 'f' || c == 'n' {
+            pos = match_literal(src, pos)?
+        } else {
+            return Err(Error.at(.UnexpectedByte, pos))
+        }
+
+        // After completing a value, unwind closing containers or advance to next sibling.
+        for {
+            pos = skip_ws(src, pos)
+            if stack.depth == 0 {
+                if pos < src.len {
+                    return Err(Error.at(.TrailingData, pos))
+                }
+                return
+            }
+            if pos >= src.len {
+                return Err(Error.at(.UnexpectedEof, pos))
+            }
+            sep := src[pos]
+            if stack.top_is_object() {
+                if sep == ',' {
+                    pos = skip_ws(src, pos + 1)
+                    if pos >= src.len {
+                        return Err(Error.at(.UnexpectedEof, pos))
+                    }
+                    if src[pos] != '"' {
+                        return Err(Error.at(.UnexpectedByte, pos))
+                    }
+                    ks := scan_string(src, pos)?
+                    if ks.end_quote >= src.len {
+                        return Err(Error.at(.UnexpectedEof, pos))
+                    }
+                    pos = skip_ws(src, ks.end_quote + 1)
+                    if pos >= src.len {
+                        return Err(Error.at(.UnexpectedEof, pos))
+                    }
+                    if src[pos] != ':' {
+                        return Err(Error.at(.UnexpectedByte, pos))
+                    }
+                    pos = skip_ws(src, pos + 1)
+                    break
+                } else if sep == '}' {
+                    pos += 1
+                    stack.pop()
+                } else {
+                    return Err(Error.at(.UnexpectedByte, pos))
+                }
+            } else {
+                if sep == ',' {
+                    pos = skip_ws(src, pos + 1)
+                    break
+                } else if sep == ']' {
+                    pos += 1
+                    stack.pop()
+                } else {
+                    return Err(Error.at(.UnexpectedByte, pos))
+                }
+            }
+        }
+    }
+}

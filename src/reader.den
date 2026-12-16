@@ -1,0 +1,498 @@
+// JSON value category shared across `Reader` and `Document`/`Value`.
+pub enum Kind {
+    Null
+    Bool
+    Number
+    String
+    Array
+    Object
+}
+
+// Borrowed raw JSON string slice (excluding surrounding quotes).
+// When `has_escapes` is false, `bytes` is already valid UTF-8 and needs no unescaping.
+pub struct RawString {
+    pub bytes: []u8
+    pub has_escapes: bool
+}
+
+impl RawString {
+    // Returns a zero-copy string view if the string has no escape sequences, or `None` if unescaping is needed.
+    pub fn as_unescaped_str(self) -> Option[string] {
+        if self.has_escapes {
+            return None
+        }
+        return self.bytes.raw_str()
+    }
+
+    // Decodes into caller-provided `out` with zero heap allocation.
+    pub fn unescape_into(self, mut out: []u8) -> Result[int in 0..=out.len, Error] {
+        if !self.has_escapes {
+            if self.bytes.len > out.len {
+                return Err(Error.at(.BufferTooSmall, 0))
+            }
+            mut i := 0
+            for i < self.bytes.len {
+                out[i] = self.bytes[i]
+                i += 1
+            }
+            return self.bytes.len
+        }
+        return unescape_into(self.bytes, mut out)
+    }
+
+    // Allocates an owned UTF-8 `string` (unescaping if needed). Fallible under `oom = "error"`.
+    pub fn to_string(self) -> Result[string, Error] {
+        if !self.has_escapes {
+            return self.bytes.raw_str().try_clone() or _ {
+                return Err(Error.at(.OutOfMemory, 0))
+            }
+        }
+        return unescape(self.bytes)
+    }
+
+    // Compares this JSON string against `target` with zero heap allocation, even when escaped.
+    pub fn equals(self, target: string) -> bool {
+        if !self.has_escapes {
+            return bytes_eq(self.bytes, target)
+        }
+        return unescaped_bytes_eq(self.bytes, target)
+    }
+}
+
+// Zero-allocation streaming pull parser over a borrowed `[]u8` slice.
+// Safe under `with Alloc = mem.none` and `[checks] oom = "error"`.
+pub struct Reader {
+    src: []u8
+    pos: int in 0..=src.len
+    max_depth: int in 1..=DEFAULT_MAX_DEPTH
+    stack: DepthStack
+    // Tracks whether the current container has already seen at least one item
+    // (1 bit per depth level, parallel to `stack`).
+    seen: [16]w64
+    // True once a root value has been consumed (used by `finish`).
+    root_done: bool
+}
+
+impl Reader {
+    pub fn new(src: []u8) -> Reader {
+        return Reader.with_max_depth(src, DEFAULT_MAX_DEPTH)
+    }
+
+    pub fn with_max_depth(src: []u8, max_depth: int in 1..=DEFAULT_MAX_DEPTH) -> Reader {
+        return Reader{
+            src: src,
+            pos: 0,
+            max_depth: max_depth,
+            stack: DepthStack.new(),
+            seen: [16]w64{},
+            root_done: false,
+        }
+    }
+
+    pub fn offset(self) -> int >= 0 {
+        return self.pos
+    }
+
+    pub fn depth(self) -> int >= 0 {
+        return self.stack.depth
+    }
+
+    fn set_seen(mut self, depth_idx: int in 0..DEFAULT_MAX_DEPTH, val: bool) {
+        word := depth_idx >> 6
+        shift := w64(depth_idx % 64)
+        bit := w64(1) << shift
+        if val {
+            self.seen[word] = self.seen[word] | bit
+        } else {
+            self.seen[word] = self.seen[word] & (~bit)
+        }
+    }
+
+    fn is_seen(self, depth_idx: int in 0..DEFAULT_MAX_DEPTH) -> bool {
+        word := depth_idx >> 6
+        shift := w64(depth_idx % 64)
+        bit := w64(1) << shift
+        return (self.seen[word] & bit) != 0
+    }
+
+    fn skip_space(mut self) {
+        self.pos = skip_ws(self.src, self.pos)
+    }
+
+    // Peeks at the kind of the next value without consuming it.
+    pub fn peek(mut self) -> Result[Kind, Error] {
+        self.skip_space()
+        if self.pos >= self.src.len {
+            return Err(Error.at(.UnexpectedEof, self.pos))
+        }
+        return switch self.src[self.pos] {
+            case 'n': .Null
+            case 't', 'f': .Bool
+            case '-', '0'..='9': .Number
+            case '"': .String
+            case '[': .Array
+            case '{': .Object
+            default: Err(Error.at(.UnexpectedByte, self.pos))
+        }
+    }
+
+    pub fn read_null(mut self) -> Result[void, Error] {
+        self.skip_space()
+        if self.pos >= self.src.len {
+            return Err(Error.at(.UnexpectedEof, self.pos))
+        }
+        if self.src[self.pos] != 'n' {
+            return Err(Error.at(.TypeMismatch, self.pos))
+        }
+        self.pos = match_literal(self.src, self.pos)?
+        if self.stack.depth == 0 {
+            self.root_done = true
+        }
+        return
+    }
+
+    pub fn read_bool(mut self) -> Result[bool, Error] {
+        self.skip_space()
+        if self.pos >= self.src.len {
+            return Err(Error.at(.UnexpectedEof, self.pos))
+        }
+        c := self.src[self.pos]
+        if c != 't' && c != 'f' {
+            return Err(Error.at(.TypeMismatch, self.pos))
+        }
+        self.pos = match_literal(self.src, self.pos)?
+        if self.stack.depth == 0 {
+            self.root_done = true
+        }
+        return c == 't'
+    }
+
+    pub fn read_number_raw(mut self) -> Result[[]u8, Error] {
+        self.skip_space()
+        if self.pos >= self.src.len {
+            return Err(Error.at(.UnexpectedEof, self.pos))
+        }
+        c := self.src[self.pos]
+        if c != '-' && (c < '0' || c > '9') {
+            return Err(Error.at(.TypeMismatch, self.pos))
+        }
+        start := self.pos
+        ns := scan_number(self.src, start)?
+        if ns.end < start || ns.end > self.src.len {
+            return Err(Error.at(.InvalidNumber, start))
+        }
+        self.pos = ns.end
+        if self.stack.depth == 0 {
+            self.root_done = true
+        }
+        return self.src[start..ns.end]
+    }
+
+    pub fn read_i64(mut self) -> Result[i64, Error] {
+        raw := self.read_number_raw()?
+        return parse_i64(raw)
+    }
+
+    pub fn read_u64(mut self) -> Result[u64, Error] {
+        raw := self.read_number_raw()?
+        return parse_u64(raw)
+    }
+
+    pub fn read_f64(mut self) -> Result[f64, Error] {
+        raw := self.read_number_raw()?
+        return parse_f64_valid(raw)
+    }
+
+    pub fn read_str_raw(mut self) -> Result[RawString, Error] {
+        self.skip_space()
+        if self.pos >= self.src.len {
+            return Err(Error.at(.UnexpectedEof, self.pos))
+        }
+        if self.src[self.pos] != '"' {
+            return Err(Error.at(.TypeMismatch, self.pos))
+        }
+        start := self.pos
+        ss := scan_string(self.src, start)?
+        if ss.end_quote <= start || ss.end_quote >= self.src.len {
+            return Err(Error.at(.UnexpectedEof, start))
+        }
+        self.pos = ss.end_quote + 1
+        if self.stack.depth == 0 {
+            self.root_done = true
+        }
+        return RawString{
+            bytes: self.src[start + 1..ss.end_quote],
+            has_escapes: ss.has_escapes,
+        }
+    }
+
+    pub fn read_str(mut self) -> Result[string, Error] {
+        raw := self.read_str_raw()?
+        return raw.to_string()
+    }
+
+    // Enters a JSON object (`{`). Drive fields with `next_key()` until it returns `None`.
+    pub fn begin_object(mut self) -> Result[void, Error] {
+        pos := skip_ws(self.src, self.pos)
+        if pos >= self.src.len {
+            self.pos = pos
+            return Err(Error.at(.UnexpectedEof, pos))
+        }
+        if self.src[pos] != '{' {
+            self.pos = pos
+            return Err(Error.at(.TypeMismatch, pos))
+        }
+        d := self.stack.depth
+        self.stack.push(true, self.max_depth, pos)?
+        if d < DEFAULT_MAX_DEPTH {
+            word := d >> 6
+            bit := w64(1) << w64(d % 64)
+            self.seen[word] = self.seen[word] & (~bit)
+        }
+        self.pos = pos + 1
+        return
+    }
+
+    // Advances to the next key in the current object, consuming `,` and `:`.
+    // Returns `None` and closes the object when `}` is reached.
+    pub fn next_key(mut self) -> Result[Option[RawString], Error] {
+        if self.stack.depth <= 0 || !self.stack.top_is_object() {
+            return Err(Error.at(.TypeMismatch, self.pos))
+        }
+        d := self.stack.depth - 1
+        self.pos = skip_ws(self.src, self.pos)
+        if self.pos >= self.src.len {
+            return Err(Error.at(.UnexpectedEof, self.pos))
+        }
+        if self.src[self.pos] == '}' {
+            self.pos += 1
+            self.stack.pop()
+            if self.stack.depth == 0 {
+                self.root_done = true
+            }
+            return None
+        }
+        if self.is_seen(d) {
+            if self.src[self.pos] != ',' {
+                return Err(Error.at(.UnexpectedByte, self.pos))
+            }
+            self.pos = skip_ws(self.src, self.pos + 1)
+            if self.pos >= self.src.len {
+                return Err(Error.at(.UnexpectedEof, self.pos))
+            }
+        }
+        if self.src[self.pos] != '"' {
+            return Err(Error.at(.UnexpectedByte, self.pos))
+        }
+        start := self.pos
+        ss := scan_string(self.src, start)?
+        if ss.end_quote <= start || ss.end_quote >= self.src.len {
+            return Err(Error.at(.UnexpectedEof, start))
+        }
+        colon_pos := skip_ws(self.src, ss.end_quote + 1)
+        if colon_pos >= self.src.len {
+            return Err(Error.at(.UnexpectedEof, colon_pos))
+        }
+        if self.src[colon_pos] != ':' {
+            return Err(Error.at(.UnexpectedByte, colon_pos))
+        }
+        self.pos = colon_pos + 1
+        self.set_seen(d, true)
+        return RawString{
+            bytes: self.src[start + 1..ss.end_quote],
+            has_escapes: ss.has_escapes,
+        }
+    }
+
+    // Enters a JSON array (`[`). Drive elements with `next_element()` until it returns `false`.
+    pub fn begin_array(mut self) -> Result[void, Error] {
+        pos := skip_ws(self.src, self.pos)
+        if pos >= self.src.len {
+            self.pos = pos
+            return Err(Error.at(.UnexpectedEof, pos))
+        }
+        if self.src[pos] != '[' {
+            self.pos = pos
+            return Err(Error.at(.TypeMismatch, pos))
+        }
+        d := self.stack.depth
+        self.stack.push(false, self.max_depth, pos)?
+        if d < DEFAULT_MAX_DEPTH {
+            word := d >> 6
+            bit := w64(1) << w64(d % 64)
+            self.seen[word] = self.seen[word] & (~bit)
+        }
+        self.pos = pos + 1
+        return
+    }
+
+    // Advances to the next element in the current array, consuming `,`.
+    // Returns `false` and closes the array when `]` is reached.
+    pub fn next_element(mut self) -> Result[bool, Error] {
+        if self.stack.depth <= 0 || self.stack.top_is_object() {
+            return Err(Error.at(.TypeMismatch, self.pos))
+        }
+        d := self.stack.depth - 1
+        self.pos = skip_ws(self.src, self.pos)
+        if self.pos >= self.src.len {
+            return Err(Error.at(.UnexpectedEof, self.pos))
+        }
+        if self.src[self.pos] == ']' {
+            self.pos += 1
+            self.stack.pop()
+            if self.stack.depth == 0 {
+                self.root_done = true
+            }
+            return false
+        }
+        if self.is_seen(d) {
+            if self.src[self.pos] != ',' {
+                return Err(Error.at(.UnexpectedByte, self.pos))
+            }
+            self.pos = skip_ws(self.src, self.pos + 1)
+            if self.pos >= self.src.len {
+                return Err(Error.at(.UnexpectedEof, self.pos))
+            }
+        }
+        self.set_seen(d, true)
+        return true
+    }
+
+    // Strictly validates and skips the next JSON value (including nested arrays/objects) iteratively.
+    pub fn skip_value(mut self) -> Result[void, Error] {
+        base_depth := self.stack.depth
+        mut pos := skip_ws(self.src, self.pos)
+        if pos >= self.src.len {
+            return Err(Error.at(.UnexpectedEof, pos))
+        }
+
+        for {
+            if pos >= self.src.len {
+                return Err(Error.at(.UnexpectedEof, pos))
+            }
+            c := self.src[pos]
+            if c == '{' {
+                self.stack.push(true, self.max_depth, pos)?
+                pos = skip_ws(self.src, pos + 1)
+                if pos >= self.src.len {
+                    return Err(Error.at(.UnexpectedEof, pos))
+                }
+                if self.src[pos] == '}' {
+                    pos += 1
+                    self.stack.pop()
+                } else {
+                    if self.src[pos] != '"' {
+                        return Err(Error.at(.UnexpectedByte, pos))
+                    }
+                    ks := scan_string(self.src, pos)?
+                    if ks.end_quote >= self.src.len {
+                        return Err(Error.at(.UnexpectedEof, pos))
+                    }
+                    pos = skip_ws(self.src, ks.end_quote + 1)
+                    if pos >= self.src.len {
+                        return Err(Error.at(.UnexpectedEof, pos))
+                    }
+                    if self.src[pos] != ':' {
+                        return Err(Error.at(.UnexpectedByte, pos))
+                    }
+                    pos = skip_ws(self.src, pos + 1)
+                    continue
+                }
+            } else if c == '[' {
+                self.stack.push(false, self.max_depth, pos)?
+                pos = skip_ws(self.src, pos + 1)
+                if pos >= self.src.len {
+                    return Err(Error.at(.UnexpectedEof, pos))
+                }
+                if self.src[pos] == ']' {
+                    pos += 1
+                    self.stack.pop()
+                } else {
+                    continue
+                }
+            } else if c == '"' {
+                ss := scan_string(self.src, pos)?
+                if ss.end_quote >= self.src.len {
+                    return Err(Error.at(.UnexpectedEof, pos))
+                }
+                pos = ss.end_quote + 1
+            } else if c == '-' || (c >= '0' && c <= '9') {
+                ns := scan_number(self.src, pos)?
+                if ns.end > self.src.len {
+                    return Err(Error.at(.InvalidNumber, pos))
+                }
+                pos = ns.end
+            } else if c == 't' || c == 'f' || c == 'n' {
+                pos = match_literal(self.src, pos)?
+            } else {
+                return Err(Error.at(.UnexpectedByte, pos))
+            }
+
+            for {
+                if self.stack.depth == base_depth {
+                    self.pos = pos
+                    if base_depth == 0 {
+                        self.root_done = true
+                    }
+                    return
+                }
+                pos = skip_ws(self.src, pos)
+                if pos >= self.src.len {
+                    return Err(Error.at(.UnexpectedEof, pos))
+                }
+                sep := self.src[pos]
+                if self.stack.top_is_object() {
+                    if sep == ',' {
+                        pos = skip_ws(self.src, pos + 1)
+                        if pos >= self.src.len {
+                            return Err(Error.at(.UnexpectedEof, pos))
+                        }
+                        if self.src[pos] != '"' {
+                            return Err(Error.at(.UnexpectedByte, pos))
+                        }
+                        ks := scan_string(self.src, pos)?
+                        if ks.end_quote >= self.src.len {
+                            return Err(Error.at(.UnexpectedEof, pos))
+                        }
+                        pos = skip_ws(self.src, ks.end_quote + 1)
+                        if pos >= self.src.len {
+                            return Err(Error.at(.UnexpectedEof, pos))
+                        }
+                        if self.src[pos] != ':' {
+                            return Err(Error.at(.UnexpectedByte, pos))
+                        }
+                        pos = skip_ws(self.src, pos + 1)
+                        break
+                    } else if sep == '}' {
+                        pos += 1
+                        self.stack.pop()
+                    } else {
+                        return Err(Error.at(.UnexpectedByte, pos))
+                    }
+                } else {
+                    if sep == ',' {
+                        pos = skip_ws(self.src, pos + 1)
+                        break
+                    } else if sep == ']' {
+                        pos += 1
+                        self.stack.pop()
+                    } else {
+                        return Err(Error.at(.UnexpectedByte, pos))
+                    }
+                }
+            }
+        }
+    }
+
+    // Verifies that a complete root value was read, all containers are closed, and only whitespace remains.
+    pub fn finish(mut self) -> Result[void, Error] {
+        if !self.root_done || self.stack.depth != 0 {
+            return Err(Error.at(.UnexpectedEof, self.pos))
+        }
+        self.skip_space()
+        if self.pos < self.src.len {
+            return Err(Error.at(.TrailingData, self.pos))
+        }
+        return
+    }
+}

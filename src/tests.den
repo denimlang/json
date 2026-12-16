@@ -1,0 +1,544 @@
+use std.mem
+
+fn assert_err_kind[T](res: Result[T, Error], want: ErrorKind) {
+    switch res {
+        case Ok(_):
+            panic("expected error, got Ok")
+        case Err(e):
+            if e.kind != want {
+                panic("unexpected error kind: {e}")
+            }
+    }
+}
+
+fn assert_void_err(res: Result[void, Error], want: ErrorKind) {
+    switch res {
+        case Ok:
+            panic("expected error, got Ok")
+        case Err(e):
+            if e.kind != want {
+                panic("unexpected error kind: {e}")
+            }
+    }
+}
+
+fn assert_ptr_err(res: Result[Option[Value], Error], want: ErrorKind) {
+    switch res {
+        case Ok(_):
+            panic("expected error, got Ok")
+        case Err(e):
+            if e.kind != want {
+                panic("unexpected error kind: {e}")
+            }
+    }
+}
+
+fn assert_invalid(src: []u8, want: ErrorKind) {
+    assert_void_err(validate(src), want)
+    assert_err_kind(parse(src), want)
+    mut buf := [64]Node{}
+    assert_err_kind(parse_into(src, mut buf), want)
+}
+
+test "rfc8259 root scalars and whitespace under Alloc.none" {
+    with Alloc = mem.none {
+        validate("null")?
+        validate("  \t\r\n true \n ")?
+        validate("false")?
+        validate("0")?
+        validate("-0")?
+        validate("1234567890")?
+        validate("-3.14159e+10")?
+        validate(`""`)?
+        validate(`"hello world"`)?
+        validate(`{}`)?
+        validate("[]")?
+
+        mut buf := [8]Node{}
+        n := parse_into("  -42  ", mut buf)?
+        assert(n == 1)
+        root := tape_root("  -42  ", buf[0..n]) or { panic("missing root") }
+        assert(root.kind() == .Number)
+        assert(root.as_i64()? == -42)
+        assert(root.as_f64()? == -42.0)
+    }
+}
+
+test "rfc8259 strict rejections across validate, parse, and parse_into" {
+    // Empty and whitespace
+    assert_invalid("", .UnexpectedEof)
+    assert_invalid("   \t\r\n  ", .UnexpectedEof)
+
+    // Trailing data
+    assert_invalid("1 2", .TrailingData)
+    assert_invalid(`{}[]`, .TrailingData)
+    assert_invalid("true false", .TrailingData)
+    assert_invalid(`"a""b"`, .TrailingData)
+
+    // Container syntax
+    assert_invalid("[1,]", .UnexpectedByte)
+    assert_invalid(`{"a":1,}`, .UnexpectedByte)
+    assert_invalid("[,1]", .UnexpectedByte)
+    assert_invalid(`{,"a":1}`, .UnexpectedByte)
+    assert_invalid(`{"a" 1}`, .UnexpectedByte)
+    assert_invalid(`{"a":}`, .UnexpectedByte)
+    assert_invalid("[1 2]", .UnexpectedByte)
+    assert_invalid(`{1:2}`, .UnexpectedByte)
+    assert_invalid(`{a:1}`, .UnexpectedByte)
+    assert_invalid(`[}`, .UnexpectedByte)
+    assert_invalid(`{]`, .UnexpectedByte)
+    assert_invalid("[[1]", .UnexpectedEof)
+    assert_invalid("[1]]", .TrailingData)
+    assert_invalid(`{`, .UnexpectedEof)
+    assert_invalid("[", .UnexpectedEof)
+
+    // Numbers
+    assert_invalid("+1", .UnexpectedByte)
+    assert_invalid(".5", .UnexpectedByte)
+    assert_invalid("1.", .InvalidNumber)
+    assert_invalid("01", .TrailingData)
+    assert_invalid("-01", .TrailingData)
+    assert_invalid("-", .InvalidNumber)
+    assert_invalid("1e", .InvalidNumber)
+    assert_invalid("1e+", .InvalidNumber)
+    assert_invalid("1e-", .InvalidNumber)
+    assert_invalid("1.e5", .InvalidNumber)
+    assert_invalid("1.2.3", .TrailingData)
+    assert_invalid("NaN", .UnexpectedByte)
+    assert_invalid("Infinity", .UnexpectedByte)
+    assert_invalid("-Infinity", .InvalidNumber)
+
+    // Literals
+    assert_invalid("tru", .InvalidLiteral)
+    assert_invalid("trux", .InvalidLiteral)
+    assert_invalid("fals", .InvalidLiteral)
+    assert_invalid("nul", .InvalidLiteral)
+    assert_invalid("True", .UnexpectedByte)
+    assert_invalid("NULL", .UnexpectedByte)
+
+    // Strings and escapes
+    assert_invalid(`"unterminated`, .UnexpectedEof)
+    assert_invalid(`"\a"`, .InvalidEscape)
+    assert_invalid(`"\x20"`, .InvalidEscape)
+    assert_invalid(`"\'"`, .InvalidEscape)
+    assert_invalid(`"\u123"`, .InvalidUnicodeEscape)
+    assert_invalid(`"\u123G"`, .InvalidUnicodeEscape)
+    assert_invalid(`"\uD800"`, .LoneSurrogate)
+    assert_invalid(`"\uD800abc"`, .LoneSurrogate)
+    assert_invalid(`"\uD800\u0041"`, .LoneSurrogate)
+    assert_invalid(`"\uDC00"`, .LoneSurrogate)
+    assert_invalid(`"\uDC00\uD800"`, .LoneSurrogate)
+
+    // Unescaped control bytes in strings (0x00, 0x0A, 0x1F)
+    ctrl_nul := [u8('"'), 0x00, '"']
+    ctrl_lf := [u8('"'), 0x0A, '"']
+    ctrl_us := [u8('"'), 0x1F, '"']
+    assert_invalid(ctrl_nul, .UnescapedControl)
+    assert_invalid(ctrl_lf, .UnescapedControl)
+    assert_invalid(ctrl_us, .UnescapedControl)
+
+    // Invalid raw UTF-8 inside strings
+    bad_overlong := [u8('"'), 0xC0, 0x80, '"']
+    bad_cont := [u8('"'), 0x80, '"']
+    bad_surrogate_utf8 := [u8('"'), 0xED, 0xA0, 0x80, '"']
+    bad_trunc := [u8('"'), 0xE2, 0x82, '"']
+    bad_high := [u8('"'), 0xF4, 0x90, 0x80, 0x80, '"']
+    assert_invalid(bad_overlong, .InvalidUtf8)
+    assert_invalid(bad_cont, .InvalidUtf8)
+    assert_invalid(bad_surrogate_utf8, .InvalidUtf8)
+    assert_invalid(bad_trunc, .InvalidUtf8)
+    assert_invalid(bad_high, .InvalidUtf8)
+}
+
+test "numbers boundary values i64, u64, f64" {
+    src := `[0, -0, 9223372036854775807, -9223372036854775808, 18446744073709551615, 9223372036854775808, 18446744073709551616, 3.141592653589793, 1e-10, 1e400]`
+    doc := parse(src)?
+    root := doc.root(src) or { panic("no root") }
+    assert(root.count() == 10)
+
+    v0 := root.at(0) or { panic("0") }
+    assert(v0.as_i64()? == 0)
+    assert(v0.as_u64()? == 0)
+    assert(v0.as_f64()? == 0.0)
+
+    v1 := root.at(1) or { panic("1") }
+    assert(v1.as_i64()? == 0)
+    assert(v1.as_f64()? == 0.0)
+
+    v2 := root.at(2) or { panic("2") }
+    assert(v2.as_i64()? == 9223372036854775807)
+
+    v3 := root.at(3) or { panic("3") }
+    assert(v3.as_i64()? == i64(-9223372036854775807) - i64(1))
+    assert_err_kind(v3.as_u64(), .NumberOverflow)
+
+    v4 := root.at(4) or { panic("4") }
+    assert(v4.as_u64()? == 18446744073709551615)
+    assert_err_kind(v4.as_i64(), .NumberOverflow)
+
+    v5 := root.at(5) or { panic("5") }
+    assert_err_kind(v5.as_i64(), .NumberOverflow)
+    assert(v5.as_u64()? == 9223372036854775808)
+
+    v6 := root.at(6) or { panic("6") }
+    assert_err_kind(v6.as_u64(), .NumberOverflow)
+
+    v7 := root.at(7) or { panic("7") }
+    assert_err_kind(v7.as_i64(), .TypeMismatch)
+    f7 := v7.as_f64()?
+    assert(f7 > 3.14159265 && f7 < 3.14159266)
+
+    v8 := root.at(8) or { panic("8") }
+    f8 := v8.as_f64()?
+    assert(f8 > 0.99e-10 && f8 < 1.01e-10)
+
+    v9 := root.at(9) or { panic("9") }
+    assert_err_kind(v9.as_f64(), .NumberOverflow)
+
+    // Strict public parse_f64 rejects non-RFC-8259 inputs
+    assert_err_kind(parse_f64("+1"), .InvalidNumber)
+    assert_err_kind(parse_f64(".5"), .InvalidNumber)
+    assert_err_kind(parse_f64("01"), .InvalidNumber)
+    assert_err_kind(parse_f64("NaN"), .InvalidNumber)
+    assert(parse_f64("123456789012345")? == 123456789012345.0)
+}
+
+test "strings escapes, utf8, and utf16 surrogate pairs" {
+    src := `{"plain":"hello","esc":"a\"b\\c\/d\be\ff\ng\rh\ti","bmp":"\u0041\u00E9\u4E2D","emoji":"\uD83D\uDE00\uD834\uDD1E","utf8":"café 中 🚀","es\u0063_key":99}`
+    doc := parse(src)?
+    root := doc.root(src) or { panic("no root") }
+
+    plain := root.get("plain") or { panic("plain") }
+    pv := plain.as_str_view()?
+    ps := plain.as_str()?
+    assert(pv == "hello")
+    assert(ps == "hello")
+
+    esc := root.get("esc") or { panic("esc") }
+    ev_view := esc.as_str_view()?
+    es := esc.as_str()?
+    assert(ev_view == None)
+    want_esc := [
+        u8('a'), '"', 'b', '\\', 'c', '/', 'd',
+        0x08, 'e', 0x0C, 'f', '\n', 'g', '\r', 'h', '\t', 'i',
+    ]
+    assert(bytes_eq(es, want_esc))
+
+    bmp := root.get("bmp") or { panic("bmp") }
+    bs := bmp.as_str()?
+    assert(bs == "Aé中")
+
+    emoji := root.get("emoji") or { panic("emoji") }
+    ems := emoji.as_str()?
+    assert(ems == "😀𝄞")
+
+    utf8_v := root.get("utf8") or { panic("utf8") }
+    uv := utf8_v.as_str_view()?
+    assert(uv == "café 中 🚀")
+
+    // Zero-alloc lookup matching an escaped JSON key!
+    with Alloc = mem.none {
+        ev := root.get("esc_key") or { panic("esc_key") }
+        ev_n := ev.as_i64()?
+        assert(ev_n == 99)
+
+        // Zero-alloc unescape_into
+        mut out := [32]u8{}
+        raw_emoji := emoji.as_raw_str()?
+        n := raw_emoji.unescape_into(mut out)?
+        assert(bytes_eq(out[0..n], "😀𝄞"))
+        eq := raw_emoji.equals("😀𝄞")
+        test assert(eq)
+    }
+}
+
+test "tape navigation, O(1) skips, iterators, and raw_json under Alloc.none" {
+    with Alloc = mem.none {
+        src := `{"skip":{"deep":[1,[2,{"x":true}],3]},"arr":[10,20,30],"flag":true,"nil":null}`
+        mut buf := [32]Node{}
+        n := parse_into(src, mut buf)?
+        root := tape_root(src, buf[0..n]) or { panic("root") }
+
+        assert(root.is_object() && !root.is_empty() && root.count() == 4)
+
+        // Jump right past nested `skip` subtree to `flag` and `nil`
+        flag := root.get("flag") or { panic("flag") }
+        assert(flag.is_bool() && flag.as_bool()?)
+
+        nil_v := root.get("nil") or { panic("nil") }
+        assert(nil_v.is_null())
+
+        skip_v := root.get("skip") or { panic("skip") }
+        assert(bytes_eq(skip_v.raw_json(), `{"deep":[1,[2,{"x":true}],3]}`))
+
+        // Cursor `for` iteration over Array elements
+        arr := root.get("arr") or { panic("arr") }
+        assert(arr.is_array() && arr.count() == 3)
+        mut sum := i64(0)
+        mut elems := arr.elements()
+        for elem := elems.next() {
+            sum += elem.as_i64()?
+        }
+        assert(sum == 60)
+
+        // Cursor `for` iteration over Object fields
+        mut keys_seen := 0
+        mut fields := root.fields()
+        for field := fields.next() {
+            keys_seen += 1
+            if field.key.equals("arr") {
+                assert(field.value.count() == 3)
+            }
+        }
+        assert(keys_seen == 4)
+    }
+}
+
+test "rfc6901 json pointer including tilde escapes" {
+    with Alloc = mem.none {
+        // Official RFC 6901 section 5 document
+        src := `{"foo":["bar","baz"],"":0,"a/b":1,"c%d":2,"e^f":3,"g|h":4,"i\\j":5,"k\"l":6," ":7,"m~n":8,"a\/~":9}`
+        mut buf := [64]Node{}
+        n := parse_into(src, mut buf)?
+        root := tape_root(src, buf[0..n]) or { panic("root") }
+
+        p_root := root.pointer("")? or { panic("empty ptr") }
+        assert(p_root.is_object())
+
+        p_foo := root.pointer("/foo")? or { panic("/foo") }
+        assert(p_foo.is_array() && p_foo.count() == 2)
+
+        p_foo0 := root.pointer("/foo/0")? or { panic("/foo/0") }
+        assert(p_foo0.as_str_view()? == "bar")
+
+        p_empty_key := root.pointer("/")? or { panic("/") }
+        assert(p_empty_key.as_i64()? == 0)
+
+        p_ab := root.pointer("/a~1b")? or { panic("/a~1b") }
+        assert(p_ab.as_i64()? == 1)
+
+        p_cd := root.pointer("/c%d")? or { panic("/c%d") }
+        assert(p_cd.as_i64()? == 2)
+
+        p_space := root.pointer("/ ")? or { panic("/ ") }
+        assert(p_space.as_i64()? == 7)
+
+        p_tilde := root.pointer("/m~0n")? or { panic("/m~0n") }
+        assert(p_tilde.as_i64()? == 8)
+
+        // Both JSON-escaped key (`a\/~`) and pointer-escaped segment (`a~1~0`)
+        p_both := root.pointer("/a~1~0")? or { panic("/a~1~0") }
+        assert(p_both.as_i64()? == 9)
+
+        // Leading zero array index must not match
+        p01 := root.pointer("/foo/01")?
+        pdash := root.pointer("/foo/-")?
+        pmiss := root.pointer("/missing")?
+        assert(p01 == None)
+        assert(pdash == None)
+        assert(pmiss == None)
+
+        // Invalid pointer syntax
+        assert_ptr_err(root.pointer("foo"), .InvalidPointer)
+        assert_ptr_err(root.pointer("/a~2b"), .InvalidPointer)
+        assert_ptr_err(root.pointer("/a~"), .InvalidPointer)
+    }
+}
+
+test "streaming pull Reader under Alloc.none" {
+    with Alloc = mem.none {
+        src := `{"id": 7, "unused": [1, {"nested": [true, null, "skip"]}, 2], "scores": [10, 20.5], "ok": false, "tag": "a\nb"}`
+        mut r := Reader.new(src)
+        k0 := r.peek()?
+        assert(k0 == .Object)
+        r.begin_object()?
+
+        mut id := i64(0)
+        mut ok := true
+        mut score_sum := 0.0
+        mut tag_matched := false
+
+        for {
+            key := r.next_key()? or { break }
+            if key.equals("id") {
+                id = r.read_i64()?
+            } else if key.equals("ok") {
+                ok = r.read_bool()?
+            } else if key.equals("scores") {
+                r.begin_array()?
+                for r.next_element()? {
+                    score_sum += r.read_f64()?
+                }
+            } else if key.equals("tag") {
+                raw := r.read_str_raw()?
+                tag_matched = raw.equals("a\nb")
+            } else {
+                r.skip_value()?
+            }
+        }
+        r.finish()?
+
+        test assert(id == 7)
+        test assert(!ok)
+        test assert(score_sum > 30.49 && score_sum < 30.51)
+        test assert(tag_matched)
+    }
+}
+
+test "depth limits and iterative stack safety" {
+    // 1024 nested arrays must succeed across validate and parse
+    mut valid_deep := [2048]u8{}
+    mut i := 0
+    for i < 1024 {
+        valid_deep[i] = '['
+        valid_deep[2047 - i] = ']'
+        i += 1
+    }
+    validate(valid_deep)?
+    doc := parse(valid_deep)?
+    assert(doc.node_count() == 1024)
+
+    // 1025 nested arrays must fail cleanly with DepthLimit
+    mut too_deep := [2050]u8{}
+    mut j := 0
+    for j < 1025 {
+        too_deep[j] = '['
+        too_deep[2049 - j] = ']'
+        j += 1
+    }
+    assert_void_err(validate(too_deep), .DepthLimit)
+    assert_err_kind(parse(too_deep), .DepthLimit)
+
+    // Custom depth limit = 3
+    validate_with_depth("[[[]]]", 3)?
+    assert_void_err(validate_with_depth("[[[[]]]]", 3), .DepthLimit)
+    assert_err_kind(parse_with_depth("[[[[]]]]", 3), .DepthLimit)
+}
+
+test "oom error handling and arena allocation" {
+    src := `{"a": [1, 2, 3, 4, 5], "b": "hello\nworld"}`
+
+    // Under a tiny memory limit, parse returns OutOfMemory instead of trapping
+    mut lim := mem.Limit.new(16)
+    with Alloc = lim.alloc() {
+        assert_err_kind(parse(src), .OutOfMemory)
+    }
+
+    // Works cleanly inside a scratch Arena
+    mut arena := mem.Arena.new(4096)
+    mut sum := i64(0)
+    with Alloc = arena.alloc() {
+        doc := parse(src)?
+        root := doc.root(src) or { panic("root") }
+        arr := root.get("a") or { panic("a") }
+        mut elems := arr.elements()
+        for e := elems.next() {
+            sum += e.as_i64()?
+        }
+    }
+    assert(sum == 15)
+}
+
+test "error line_col and formatting" {
+    src := `{
+  "a": 1,
+  "b": [
+    true,
+    bad
+  ]
+}`
+    switch parse(src) {
+        case Ok(_):
+            panic("expected parse error")
+        case Err(e):
+            assert(e.kind == .UnexpectedByte)
+            lc := e.line_col(src)
+            assert(lc.line == 5 && lc.col == 5)
+            // Verify custom fmt.Writer implementation via print/interpolation
+            msg := "{e}"
+            assert(msg.starts_with("json: unexpected byte at byte "))
+    }
+}
+
+test "O(1) ObjectIndex with duplicate key handling and escaped keys" {
+    src := `{"a": 1, "b": {"nested": [true, false]}, "es\u0063": "ok", "a": 42}`
+    doc := parse(src)?
+    root := doc.root(src) or { panic("root") }
+
+    idx := root.index()?
+    assert(!idx.is_empty() && idx.len() == 3)
+    assert(idx.contains("a") && idx.contains("b") && idx.contains("esc") && !idx.contains("missing"))
+
+    // Last duplicate key wins in `index()`
+    va := idx.get(root, "a") or { panic("a") }
+    assert(va.as_i64()? == 42)
+
+    ve := idx.get(root, "esc") or { panic("esc") }
+    assert(ve.as_str_view()? == "ok")
+
+    vb := idx.get(root, "b") or { panic("b") }
+    assert(vb.is_object())
+
+    // `index_unique()` rejects duplicate keys
+    assert_err_kind(root.index_unique(), .DuplicateKey)
+
+    // Non-object returns TypeMismatch
+    assert_err_kind(va.index(), .TypeMismatch)
+}
+
+test "owned Dom tree with insertion-ordered Map, arrays, numbers, and OOM" {
+    src := `{"z": 1, "a": [null, true, -5, 18446744073709551615, 2.5, "hi\n!"], "m": {"k": "v"}}`
+    dom := parse_dom(src)?
+    assert(dom.len() == 3)
+
+    switch dom {
+        case .Object(fields):
+            // Insertion order preserved: z, a, m
+            mut order := 0
+            for k, _ in fields {
+                if order == 0 {
+                    test assert(k == "z")
+                } else if order == 1 {
+                    test assert(k == "a")
+                } else if order == 2 {
+                    test assert(k == "m")
+                }
+                order += 1
+            }
+            test assert(order == 3)
+
+            if vz := fields.get("z") {
+                test assert(vz.as_i64() == 1)
+                test assert(vz.as_u64() == u64(1))
+                test assert(vz.as_f64() == 1.0)
+            } else {
+                panic("missing z")
+            }
+
+            if va := fields.get("a") {
+                test assert(va.len() == 6)
+                switch va {
+                    case .Array(items):
+                        test assert(items[0].is_null())
+                        test assert(items[1].as_bool() == true)
+                        test assert(items[2].as_i64() == -5)
+                        test assert(items[2].as_u64() == None)
+                        test assert(items[3].as_u64() == u64(18446744073709551615))
+                        test assert(items[4].as_f64() == 2.5)
+                        test assert(items[5].as_str() == "hi\n!")
+                    default:
+                        panic("expected array")
+                }
+            } else {
+                panic("missing a")
+            }
+        default:
+            panic("expected object")
+    }
+
+    // OOM safety under tiny mem.Limit
+    mut lim := mem.Limit.new(24)
+    with Alloc = lim.alloc() {
+        assert_err_kind(parse_dom(src), .OutOfMemory)
+    }
+}
