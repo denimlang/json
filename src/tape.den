@@ -128,7 +128,7 @@ fn parse_core(
     if src.len > MAX_TAPE_INPUT {
         return Err(Error.at(.InputTooLarge, 0))
     }
-    mut nodes := list()
+    mut nodes := [..]Node{}
     // Heuristic initial capacity (~1 node per 6 input bytes) minimizes reallocations.
     est := if src.len < 96 then 16 else src.len / 6
     nodes.try_reserve(est) or _ {

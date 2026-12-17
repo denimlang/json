@@ -149,7 +149,7 @@ impl Writer {
     // Creates a JSON writer with `indent` spaces per nesting level (`0` = compact single-line).
     pub fn with_indent(indent: int in 0..=16) -> Writer {
         return Writer{
-            buf: list(),
+            buf: [..]u8{},
             indent: indent,
             depth: 0,
             is_obj: [16]w64{},

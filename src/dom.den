@@ -82,7 +82,7 @@ fn node_to_dom(src: []u8, nodes: []Node, idx: int in 0..nodes.len) -> Result[Dom
         return .String(own s)
     }
     if k == TAG_ARRAY {
-        mut items := list()
+        mut items := [..]Dom{}
         end := int(n.next)
         mut cur := idx + 1
         for cur < end && cur < nodes.len {
@@ -99,7 +99,7 @@ fn node_to_dom(src: []u8, nodes: []Node, idx: int in 0..nodes.len) -> Result[Dom
         return .Array(own items)
     }
     if k == TAG_OBJECT {
-        mut fields := list()
+        mut fields := [..]DomField{}
         end := int(n.next)
         mut cur := idx + 1
         for cur < end && cur < nodes.len {

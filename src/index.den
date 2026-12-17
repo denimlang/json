@@ -111,8 +111,8 @@ impl Value {
             return Err(Error.at(.TypeMismatch, n_off).with_src(self.src))
         }
         n_fields := self.count()
-        mut entries := list()
-        mut buckets := list()
+        mut entries := [..]IndexEntry{}
+        mut buckets := [..]int{}
         if n_fields == 0 {
             return ObjectIndex{entries: own entries, buckets: own buckets}
         }

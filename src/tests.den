@@ -50,7 +50,7 @@ fn dom_get_req(d: Dom, key: string) -> Result[Dom, Error] {
     val := opt or {
         return Err(Error.at(.TypeMismatch, 0))
     }
-    return Ok(val)
+    return val
 }
 
 fn dom_at_req(d: Dom, idx: int >= 0) -> Result[Dom, Error] {
@@ -58,7 +58,7 @@ fn dom_at_req(d: Dom, idx: int >= 0) -> Result[Dom, Error] {
     val := opt or {
         return Err(Error.at(.TypeMismatch, 0))
     }
-    return Ok(val)
+    return val
 }
 
 fn dom_keys_csv(d: Dom) -> Result[string, Error] {
@@ -79,7 +79,7 @@ fn dom_keys_csv(d: Dom) -> Result[string, Error] {
         }
     }
     sb := strings.Builder{buf: own out}
-    return Ok(sb.finish())
+    return sb.finish()
 }
 
 test "rfc8259 root scalars and whitespace under Alloc.none" {
