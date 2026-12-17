@@ -1,0 +1,557 @@
+// Fast, zero-dependency RFC 8259 JSON serializer and streaming `Writer`.
+// Supports compact single-line output (ideal for NDJSON/log streams), deterministic
+// pretty-printed output with optional sorted object keys, and direct streaming emission
+// without allocating an intermediate `Dom` or `Value` tree.
+// Safe under `[checks] unproved = "error"` and `[checks] oom = "error"`.
+
+use std.strings
+
+// Streaming JSON builder / writer with fixed-size nesting state (zero extra allocs for containers).
+pub struct Writer {
+    buf: [..]u8
+    indent: int in 0..=16
+    depth: int in 0..=DEFAULT_MAX_DEPTH
+    is_obj: [16]w64
+    has_items: [16]w64
+    expect_value: bool
+}
+
+fn push_byte(mut buf: [..]u8, b: u8) -> Result[void, Error] {
+    buf.try_push(b) or _ {
+        return Err(Error.at(.OutOfMemory, 0))
+    }
+    return
+}
+
+fn push_bytes(mut buf: [..]u8, data: []u8) -> Result[void, Error] {
+    buf.try_append(data) or _ {
+        return Err(Error.at(.OutOfMemory, 0))
+    }
+    return
+}
+
+fn write_escaped_string_bytes(mut buf: [..]u8, s: string) -> Result[void, Error] {
+    push_byte(mut buf, '"')?
+    b := []u8(s)
+    mut i := 0
+    for i < b.len {
+        run_start := i
+        for i < b.len {
+            c := b[i]
+            if c == '"' || c == '\\' || c < 0x20 {
+                break
+            }
+            i += 1
+        }
+        if i > run_start && i <= b.len {
+            push_bytes(mut buf, b[run_start..i])?
+        }
+        if i >= b.len {
+            break
+        }
+        c := b[i]
+        switch c {
+            case '"':
+                push_bytes(mut buf, `\"`)?
+            case '\\':
+                push_bytes(mut buf, `\\`)?
+            case '\n':
+                push_bytes(mut buf, `\n`)?
+            case '\r':
+                push_bytes(mut buf, `\r`)?
+            case '\t':
+                push_bytes(mut buf, `\t`)?
+            case 0x08:
+                push_bytes(mut buf, `\b`)?
+            case 0x0C:
+                push_bytes(mut buf, `\f`)?
+            default:
+                if c < 0x20 {
+                    push_bytes(mut buf, `\u00`)?
+                    push_byte(mut buf, hex_char(c >> 4))?
+                    push_byte(mut buf, hex_char(c % 16))?
+                } else {
+                    push_byte(mut buf, c)?
+                }
+        }
+        i += 1
+    }
+    push_byte(mut buf, '"')?
+    return
+}
+
+fn write_u64_digits(mut buf: [..]u8, v: u64) -> Result[void, Error] {
+    if v == 0 {
+        return push_byte(mut buf, '0')
+    }
+    mut tmp := [24]u8{}
+    mut n := 0
+    mut x := v
+    for x > 0 && n < 24 {
+        d := x % 10
+        tmp[n] = u8(d) + '0'
+        x = x / 10
+        n += 1
+    }
+    mut i := n
+    for i > 0 && i <= 24 {
+        i -= 1
+        push_byte(mut buf, tmp[i])?
+    }
+    return
+}
+
+fn write_i64_digits(mut buf: [..]u8, v: i64) -> Result[void, Error] {
+    if v < 0 {
+        push_byte(mut buf, '-')?
+        // Compute magnitude in wrapping u64 so `i64.MIN` never overflows.
+        mag := u64(w64(0) - w64(v))
+        return write_u64_digits(mut buf, mag)
+    }
+    return write_u64_digits(mut buf, u64(v))
+}
+
+fn write_f64_digits(mut buf: [..]u8, v: f64) -> Result[void, Error] {
+    if !v.is_finite() {
+        return Err(Error.at(.InvalidNumber, 0))
+    }
+    // Preserve IEEE 754 representation while ensuring float tokens never collapse to integer tokens.
+    mut sb := strings.Builder.try_with_cap(32) or _ {
+        return Err(Error.at(.OutOfMemory, 0))
+    }
+    sb.try_write("{v}") or _ {
+        return Err(Error.at(.OutOfMemory, 0))
+    }
+    b := []u8(sb.str())
+    push_bytes(mut buf, b)?
+    mut has_marker := false
+    mut i := 0
+    for i < b.len {
+        c := b[i]
+        if c == '.' || c == 'e' || c == 'E' {
+            has_marker = true
+            break
+        }
+        i += 1
+    }
+    if !has_marker {
+        push_bytes(mut buf, ".0")?
+    }
+    return
+}
+
+impl Writer {
+    // Creates a compact single-line JSON writer (zero initial allocation).
+    pub fn new() -> Writer {
+        return Writer.with_indent(0)
+    }
+
+    // Creates a JSON writer with `indent` spaces per nesting level (`0` = compact single-line).
+    pub fn with_indent(indent: int in 0..=16) -> Writer {
+        return Writer{
+            buf: list(),
+            indent: indent,
+            depth: 0,
+            is_obj: [16]w64{},
+            has_items: [16]w64{},
+            expect_value: false,
+        }
+    }
+
+    // Creates a compact JSON writer with pre-reserved byte capacity.
+    pub fn with_capacity(cap: int >= 0) -> Result[Writer, Error] {
+        return Writer.with_indent_capacity(0, cap)
+    }
+
+    // Creates a JSON writer with `indent` spaces per level and pre-reserved byte capacity.
+    pub fn with_indent_capacity(indent: int in 0..=16, cap: int >= 0) -> Result[Writer, Error] {
+        mut w := Writer.with_indent(indent)
+        if cap > 0 {
+            w.buf.try_reserve(cap) or _ {
+                return Err(Error.at(.OutOfMemory, 0))
+            }
+        }
+        return w
+    }
+
+    pub fn len(self) -> int >= 0 {
+        return self.buf.len
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.buf.len == 0
+    }
+
+    pub fn as_bytes(self) -> []u8 {
+        return self.buf
+    }
+
+    pub fn as_str(self) -> string {
+        return self.buf.raw_str()
+    }
+
+    pub fn clear(mut self) {
+        self.buf.clear()
+        self.depth = 0
+        self.is_obj = [16]w64{}
+        self.has_items = [16]w64{}
+        self.expect_value = false
+    }
+
+    // Consumes the writer and returns the encoded UTF-8 JSON string without copying.
+    pub fn finish(own self) -> string {
+        sb := strings.Builder{buf: own self.buf}
+        return sb.finish()
+    }
+
+    fn write_indent(mut self, level: int in 0..=DEFAULT_MAX_DEPTH) -> Result[void, Error] {
+        if self.indent == 0 {
+            return
+        }
+        total := level * self.indent
+        mut i := 0
+        for i < total {
+            push_byte(mut self.buf, ' ')?
+            i += 1
+        }
+        return
+    }
+
+    fn current_has_items(self) -> bool {
+        if self.depth == 0 {
+            return false
+        }
+        idx := self.depth - 1
+        word := idx >> 6
+        bit := w64(1) << w64(idx % 64)
+        return (self.has_items[word] & bit) != 0
+    }
+
+    fn set_current_has_items(mut self) {
+        if self.depth == 0 {
+            return
+        }
+        idx := self.depth - 1
+        word := idx >> 6
+        bit := w64(1) << w64(idx % 64)
+        self.has_items[word] = self.has_items[word] | bit
+    }
+
+    fn before_value(mut self) -> Result[void, Error] {
+        if self.expect_value {
+            self.expect_value = false
+            return
+        }
+        if self.depth > 0 {
+            if self.current_has_items() {
+                push_byte(mut self.buf, ',')?
+            }
+            if self.indent > 0 {
+                push_byte(mut self.buf, '\n')?
+                self.write_indent(self.depth)?
+            }
+            self.set_current_has_items()
+        }
+        return
+    }
+
+    pub fn write_null(mut self) -> Result[void, Error] {
+        self.before_value()?
+        return push_bytes(mut self.buf, "null")
+    }
+
+    pub fn write_bool(mut self, v: bool) -> Result[void, Error] {
+        self.before_value()?
+        return push_bytes(mut self.buf, if v then "true" else "false")
+    }
+
+    pub fn write_i64(mut self, v: i64) -> Result[void, Error] {
+        self.before_value()?
+        return write_i64_digits(mut self.buf, v)
+    }
+
+    pub fn write_u64(mut self, v: u64) -> Result[void, Error] {
+        self.before_value()?
+        return write_u64_digits(mut self.buf, v)
+    }
+
+    pub fn write_f64(mut self, v: f64) -> Result[void, Error] {
+        self.before_value()?
+        return write_f64_digits(mut self.buf, v)
+    }
+
+    pub fn write_string(mut self, s: string) -> Result[void, Error] {
+        self.before_value()?
+        return write_escaped_string_bytes(mut self.buf, s)
+    }
+
+    // Emits a pre-validated raw JSON fragment as the next value.
+    pub fn write_raw(mut self, raw_json: []u8) -> Result[void, Error] {
+        self.before_value()?
+        return push_bytes(mut self.buf, raw_json)
+    }
+
+    pub fn begin_array(mut self) -> Result[void, Error] {
+        self.before_value()?
+        if self.depth >= DEFAULT_MAX_DEPTH {
+            return Err(Error.at(.DepthLimit, 0))
+        }
+        push_byte(mut self.buf, '[')?
+        d := self.depth
+        word := d >> 6
+        bit := w64(1) << w64(d % 64)
+        self.is_obj[word] = self.is_obj[word] & (~bit)
+        self.has_items[word] = self.has_items[word] & (~bit)
+        self.depth = d + 1
+        return
+    }
+
+    pub fn end_array(mut self) -> Result[void, Error] {
+        if self.depth == 0 {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
+        had_items := self.current_has_items()
+        self.depth -= 1
+        if had_items && self.indent > 0 {
+            push_byte(mut self.buf, '\n')?
+            self.write_indent(self.depth)?
+        }
+        return push_byte(mut self.buf, ']')
+    }
+
+    pub fn begin_object(mut self) -> Result[void, Error] {
+        self.before_value()?
+        if self.depth >= DEFAULT_MAX_DEPTH {
+            return Err(Error.at(.DepthLimit, 0))
+        }
+        push_byte(mut self.buf, '{')?
+        d := self.depth
+        word := d >> 6
+        bit := w64(1) << w64(d % 64)
+        self.is_obj[word] = self.is_obj[word] | bit
+        self.has_items[word] = self.has_items[word] & (~bit)
+        self.depth = d + 1
+        return
+    }
+
+    pub fn end_object(mut self) -> Result[void, Error] {
+        if self.depth == 0 {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
+        had_items := self.current_has_items()
+        self.depth -= 1
+        if had_items && self.indent > 0 {
+            push_byte(mut self.buf, '\n')?
+            self.write_indent(self.depth)?
+        }
+        return push_byte(mut self.buf, '}')
+    }
+
+    // Writes an object member key followed by `:` (or `: ` when pretty-printing).
+    pub fn write_key(mut self, key: string) -> Result[void, Error] {
+        if self.depth == 0 {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
+        if self.current_has_items() {
+            push_byte(mut self.buf, ',')?
+        }
+        if self.indent > 0 {
+            push_byte(mut self.buf, '\n')?
+            self.write_indent(self.depth)?
+        }
+        self.set_current_has_items()
+        write_escaped_string_bytes(mut self.buf, key)?
+        if self.indent > 0 {
+            push_bytes(mut self.buf, ": ")?
+        } else {
+            push_byte(mut self.buf, ':')?
+        }
+        self.expect_value = true
+        return
+    }
+
+    pub fn field_null(mut self, key: string) -> Result[void, Error] {
+        self.write_key(key)?
+        return self.write_null()
+    }
+
+    pub fn field_bool(mut self, key: string, v: bool) -> Result[void, Error] {
+        self.write_key(key)?
+        return self.write_bool(v)
+    }
+
+    pub fn field_i64(mut self, key: string, v: i64) -> Result[void, Error] {
+        self.write_key(key)?
+        return self.write_i64(v)
+    }
+
+    pub fn field_u64(mut self, key: string, v: u64) -> Result[void, Error] {
+        self.write_key(key)?
+        return self.write_u64(v)
+    }
+
+    pub fn field_f64(mut self, key: string, v: f64) -> Result[void, Error] {
+        self.write_key(key)?
+        return self.write_f64(v)
+    }
+
+    pub fn field_string(mut self, key: string, v: string) -> Result[void, Error] {
+        self.write_key(key)?
+        return self.write_string(v)
+    }
+
+    pub fn field_dom(mut self, key: string, v: Dom) -> Result[void, Error] {
+        self.write_key(key)?
+        return self.write_dom(v)
+    }
+
+    // Encodes an owned `Dom` value preserving object key insertion order.
+    pub fn write_dom(mut self, val: Dom) -> Result[void, Error] {
+        return self.write_dom_impl(val, false)
+    }
+
+    // Encodes an owned `Dom` value with lexicographically sorted object keys.
+    pub fn write_dom_sorted(mut self, val: Dom) -> Result[void, Error] {
+        return self.write_dom_impl(val, true)
+    }
+
+    fn write_dom_impl(mut self, val: Dom, sort_keys: bool) -> Result[void, Error] {
+        switch val {
+            case .Null:
+                return self.write_null()
+            case .Bool(v):
+                return self.write_bool(v)
+            case .Int(v):
+                return self.write_i64(v)
+            case .Float(v):
+                return self.write_f64(v)
+            case .String(s):
+                return self.write_string(s)
+            case .Array(items):
+                self.begin_array()?
+                mut i := 0
+                for i < items.len {
+                    self.write_dom_impl(items[i], sort_keys)?
+                    i += 1
+                }
+                return self.end_array()
+            case .Object(fields):
+                self.begin_object()?
+                if !sort_keys || fields.len <= 1 {
+                    mut i := 0
+                    for i < fields.len {
+                        self.write_key(fields[i].key)?
+                        self.write_dom_impl(fields[i].value, sort_keys)?
+                        i += 1
+                    }
+                } else {
+                    mut order := [..]int{}
+                    order.try_reserve(fields.len) or _ {
+                        return Err(Error.at(.OutOfMemory, 0))
+                    }
+                    mut i := 0
+                    for i < fields.len {
+                        order.try_push(i) or _ {
+                            return Err(Error.at(.OutOfMemory, 0))
+                        }
+                        i += 1
+                    }
+                    try_sort_by(mut order, (a, b) => {
+                        if a >= 0 && a < fields.len && b >= 0 && b < fields.len {
+                            return fields[a].key < fields[b].key
+                        }
+                        return a < b
+                    }) or _ {
+                        return Err(Error.at(.OutOfMemory, 0))
+                    }
+                    mut oi := 0
+                    for oi < order.len {
+                        idx := order[oi]
+                        if idx >= 0 && idx < fields.len {
+                            self.write_key(fields[idx].key)?
+                            self.write_dom_impl(fields[idx].value, sort_keys)?
+                        }
+                        oi += 1
+                    }
+                }
+                return self.end_object()
+        }
+    }
+
+    // Encodes a tape `Value` directly without materializing an intermediate `Dom`.
+    pub fn write_value(mut self, val: Value) -> Result[void, Error] {
+        if !val.exists() || val.is_null() {
+            return self.write_null()
+        }
+        switch val.kind() {
+            case .Null:
+                return self.write_null()
+            case .Bool:
+                b := val.as_bool()?
+                return self.write_bool(b)
+            case .Number:
+                return self.write_raw(val.raw())
+            case .String:
+                s := val.as_str()?
+                return self.write_string(s)
+            case .Array:
+                self.begin_array()?
+                mut it := val.elements()
+                for elem := it.next() {
+                    self.write_value(elem)?
+                }
+                return self.end_array()
+            case .Object:
+                self.begin_object()?
+                mut it := val.fields()
+                for f := it.next() {
+                    k := f.key.to_string()?
+                    self.write_key(k)?
+                    self.write_value(f.value)?
+                }
+                return self.end_object()
+        }
+    }
+}
+
+// Encodes `val` as compact single-line RFC 8259 JSON (ideal for NDJSON/log streams).
+pub fn encode(val: Dom) -> Result[string, Error] {
+    mut w := Writer.new()
+    w.write_dom(val)?
+    return w.finish()
+}
+
+// Encodes `val` as compact single-line RFC 8259 JSON with lexicographically sorted object keys.
+pub fn encode_sorted(val: Dom) -> Result[string, Error] {
+    mut w := Writer.new()
+    w.write_dom_sorted(val)?
+    return w.finish()
+}
+
+// Encodes `val` as deterministic indented RFC 8259 JSON preserving object key order.
+pub fn encode_pretty(val: Dom, indent: int in 0..=16) -> Result[string, Error] {
+    mut w := Writer.with_indent(indent)
+    w.write_dom(val)?
+    return w.finish()
+}
+
+// Encodes `val` as deterministic indented RFC 8259 JSON with lexicographically sorted object keys.
+pub fn encode_pretty_sorted(val: Dom, indent: int in 0..=16) -> Result[string, Error] {
+    mut w := Writer.with_indent(indent)
+    w.write_dom_sorted(val)?
+    return w.finish()
+}
+
+// Encodes a tape `Value` as compact single-line RFC 8259 JSON.
+pub fn encode_value(val: Value) -> Result[string, Error] {
+    mut w := Writer.new()
+    w.write_value(val)?
+    return w.finish()
+}
+
+// Encodes a tape `Value` as indented RFC 8259 JSON.
+pub fn encode_value_pretty(val: Value, indent: int in 0..=16) -> Result[string, Error] {
+    mut w := Writer.with_indent(indent)
+    w.write_value(val)?
+    return w.finish()
+}

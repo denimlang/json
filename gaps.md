@@ -1,6 +1,6 @@
 # Language, Prover, and Stdlib Gaps
 
-Observed while building `pkgs/json` on Denim `0.2.4` (`denim report`: **1,488 / 1,511 checks proved**, only **17** unproved checks in library code + 6 test-helper panics, and **0** unproved checks in hot parsing/scanning/query loops).
+Observed while building and upgrading `pkgs/json` on Denim `0.2.4` (`denim report`: **1,887 / 1,887 checks proved, 0 run at runtime** under `[checks] unproved = "error"` and `oom = "error"`).
 
 ---
 
@@ -23,7 +23,7 @@ To push beyond scalar C speed (~1.2–1.5 GB/s) into simdjson/yyjson territory (
 
 ## 2. Prover Gaps
 
-17 checks remain at runtime across library code (all outside the hot parse/validate loops):
+All 1,887 checks are now statically proved, but hitting `unproved = "error"` surfaced several prover friction points that required non-obvious workarounds:
 
 - **Slice-element struct copies drop field type rules (8 checks):**
   `Node.start` is declared `i32 >= 0` (`src/tape.den`), yet reading `n := self.nodes[self.idx]` and passing `int(n.start)` to `Error.at` drops `>= 0` in `Value.as_bool`, `as_i64`, `as_u64`, `as_f64`, `as_raw_str` (`src/tape.den:754–803`), `Value.build_index` (`src/index.den:52,58`), and `node_to_dom` (`src/dom.den:86`). The same drop required a redundant `ks >= 0` guard in `ObjectIter.next`.
@@ -41,6 +41,14 @@ To push beyond scalar C speed (~1.2–1.5 GB/s) into simdjson/yyjson territory (
   - Bounded-digit accumulation (`acc * 10 + d` for `<= 15` digits in `parse_f64_valid`) cannot prove `< 10^15 < u64.MAX` (used `w64`).
   - Division-inverted overflow guard (`acc > (MAX_TAPE_INPUT - d) / 10` in `parse_pointer_index`) was not inverted (used literal `214_748_363`).
   - Callee slice-length postconditions are not back-propagated: `parse_hex4(src, pos + 2)?` implies `src.len - pos >= 6`, yet `pos += 6` needed an explicit caller-side `src.len - pos < 6` guard.
+- **`test assert(opt == value)` drops earlier facts (confirmed 2026-12-17, in `notes/issues.md`):**
+  The trigger is comparing an `Option[T]` with a plain value inside `test assert`, not the enum, the `switch` or the loop. Afterwards the loop index, the list length and guarded counters are unknown:
+  ```denim
+  for x in xs { test assert(opt(x) == 1) }  // index could be negative, could overflow int
+  ```
+  Workaround: take the value out first (`v := opt(x) or { return Err(...) }`, then `test assert(v == 1)`), as `src/tests.den` does.
+- **Unwind-loop termination on depth counter (`src/tape.den`):**
+  Unwind loops bounded by an integer depth counter (`for stack.depth > 0`) fail termination checking unless rewritten as `steps := stack.depth + 1; for _ in 0..steps`. The shrink inside `stack.pop()` is not seen by the loop (confirmed 2026-12-17, in `notes/issues.md`).
 
 ---
 
@@ -54,16 +62,19 @@ To push beyond scalar C speed (~1.2–1.5 GB/s) into simdjson/yyjson territory (
   You cannot write `print("{root.field(\"service\")}")` or `print("{v.as_i64()?}")`, so queried fields must be bound to locals on the lines above. Intentional rule per `notes/spec/lexical.md` and `notes/plan.md` to keep interpolation side-effect-free and readable.
 - **No `Option` -> `Result` bridge on `?` (Intentional):**
   Inside a `Result`-returning function, `opt?` is intentionally rejected with a fix to `or { return Err(...) }` (`notes/m8-progress.md`, `notes/plan.md`), keeping `Option` and `Result` error paths explicit.
-- **`Map` requires owned keys (no zero-copy / custom-hash lookup keys):**
-  Insertion-ordered `Map[K, V]` landed and now powers `ObjectIndex` (`src/index.den`) and owned `Dom` (`src/dom.den`), both `oom = "error"` safe via `try_set`/`try_reserve`. However, `Map.try_set(own k, own v)` requires cloning each unescaped key into an owned `string`, because `Map` cannot store borrowed `[]u8` slices or take a custom hash/equality comparator over `{start, end}` tape offsets. Building a zero-copy O(1) index over a flat tape still requires either borrowed-view keys or custom hash/eq concepts.
-- **User-defined structs cannot implement `for x in ...`:**
-  The `start`/`next` iterable protocol only works for stdlib types (`std.utf8.Runes`, `string.lines`). Callers must iterate with the cursor form `mut it := val.elements(); for e := it.next() { ... }` instead of `for e in val.elements() { ... }`.
+- **No built-in/stdlib `Map[K, V]` in Denim 0.2.4:**
+  `Map` was removed from the language/stdlib, requiring a hand-rolled FNV-1a open-addressing hash table in `src/index.den` and insertion-ordered `[..]DomField` linear/indexed storage in `src/dom.den`.
+- **Non-Copy error types cannot be moved out of a borrowed `Result`:**
+  Adding an owned `string` field to `Error` makes `Error` non-Copy, so `return Err(e)` fails when moving `e` out of a borrowed `Result[T, Error]`. `Error` stays Copy (`kind`, `offset`, `line`, `col`) with `Error.message(self) -> string` computed on demand (`src/error.den`).
+- **Temporary-view lifetime ergonomics on chained calls (Intentional):**
+  Chaining a view accessor onto a `?` expression (`s := dom_at_req(dom, 0)?.as_str() or { ... }`) is intentionally rejected (`cannot hold a view of a temporary value`), requiring an extra local binding (`d := ...?; s := d.as_str() or { ... }`).
 - **Generics cannot instantiate over `void` or view types:**
   A generic helper like `fn check[T](res: Result[T, Error])` rejects both `Result[void, Error]` and `Result[Option[Value], Error]`, forcing monomorphic duplicates (`src/tests.den`).
 - **Purity checker marks stack-local `mut` scratch helpers impure:**
   `RawString.equals` has no capabilities, globals, or allocations, yet calling `encode_utf8_buf(cp, mut tmp, 0)` on a stack-local `[4]u8` marks it impure, preventing its use in `assert(...)` or ghost bindings.
-- **Compiler bug — false-positive conversion hint (`src/number.den:178`):**
-  `mut acc := w64(0)` (and `u64(0)`) emits `hint: w64(...) is not needed here; first use decides w64` with fix `mut acc := 0`, but applying the fix fails compilation on `acc = acc * 10 + w64(b - '0')` (`cannot mix int and w64 with +`) because `acc * 10` defaults `acc` to `int` first.
+- **Compiler bugs: two hints whose fix does not build (confirmed 2026-12-17, in `notes/issues.md`):**
+  - `mut order := [..]int{}` (`src/encode.den:448`) is told to use `list()`. `try_reserve` is not the cause: pushing the `mut i := 0` counter and then calling `try_sort_by` leaves the element type as `T`.
+  - `acc = w64(10) * acc + w64(b - '0')` (`src/number.den:187`) is told that `10` already has type `w64`, but that `w64(10)` is what decides the type of `acc`.
 - **No `\xNN` escapes in string literals:**
   Byte char literals support `'\x7f'`, while double-quoted strings do not (`\b`, `\f`, `\x08`, `\x0c` cannot be written in string literals), forcing byte arrays for control-character tests.
 - **Duplicate tape builder loop for `[..]Node` vs `[]Node`:**
@@ -73,6 +84,7 @@ To push beyond scalar C speed (~1.2–1.5 GB/s) into simdjson/yyjson territory (
 
 ## 4. Standard Library Gaps
 
+- **No direct owned `[..]u8 -> string` conversion (raised in `notes/plan.md`):** `b.utf8()` gives only a view, so returning the text of an owned byte list requires wrapping it in `strings.Builder{buf: own buf}.finish()` (`src/encode.den`, `src/tests.den`).
 - **No `std.utf8.encode`:** `std.utf8` provides `decode` and `validate`, but no code-point-to-UTF-8 encoder (implemented locally as `encode_utf8_buf` in `src/utf8.den`).
 - **No fast float parser in stdlib / `[]u8` overload (Solved for algorithm):** `std.strings.parse_f64` already implements Eisel-Lemire in `compiler/cgen/src/print/runtime_wuffs.rs` with zero libc `strtod` or `libm` calls, and converting `[]u8` via `.raw_str()` is zero-cost.
 - **No `std.time` monotonic clock:** Required to write self-contained Denim microbenchmarks without an external timer harness.

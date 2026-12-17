@@ -40,6 +40,10 @@ impl Node {
         }
     }
 
+    fn start_offset(self) -> int >= 0 {
+        return if self.start >= 0 then int(self.start) else 0
+    }
+
     fn kind(self) -> Kind {
         return switch self.tag & TAG_KIND_MASK {
             case TAG_NULL: .Null
@@ -104,10 +108,16 @@ pub fn parse_with_depth(src: []u8, max_depth: int in 1..=DEFAULT_MAX_DEPTH) -> R
     }
     if max_depth <= FAST_STACK_CAP || src.len < FAST_STACK_CAP * 2 {
         mut small := [64]i32{}
-        return parse_core(src, mut small, max_depth)
+        doc := parse_core(src, mut small, max_depth) or e {
+            return Err(e.with_src(src))
+        }
+        return doc
     }
     mut full := [1024]i32{}
-    return parse_core(src, mut full, max_depth)
+    doc := parse_core(src, mut full, max_depth) or e {
+        return Err(e.with_src(src))
+    }
+    return doc
 }
 
 fn parse_core(
@@ -361,10 +371,16 @@ pub fn parse_into_with_depth(
     }
     if max_depth <= FAST_STACK_CAP || src.len < FAST_STACK_CAP * 2 {
         mut small := [64]i32{}
-        return parse_into_core(src, mut buf, mut small, max_depth)
+        n := parse_into_core(src, mut buf, mut small, max_depth) or e {
+            return Err(e.with_src(src))
+        }
+        return n
     }
     mut full := [1024]i32{}
-    return parse_into_core(src, mut buf, mut full, max_depth)
+    n := parse_into_core(src, mut buf, mut full, max_depth) or e {
+        return Err(e.with_src(src))
+    }
+    return n
 }
 
 fn parse_into_core(
@@ -495,7 +511,8 @@ fn parse_into_core(
             return Err(Error.at(.UnexpectedByte, pos))
         }
 
-        for {
+        unwind_steps := stack.depth + 1
+        for _ in 0..unwind_steps {
             pos = skip_ws(src, pos)
             if stack.depth == 0 {
                 if pos < src.len {
@@ -571,6 +588,9 @@ fn parse_into_core(
                     return Err(Error.at(.UnexpectedByte, pos))
                 }
             }
+        }
+        if pos > src.len {
+            return Err(Error.at(.UnexpectedEof, src.len))
         }
     }
 }
@@ -693,6 +713,23 @@ impl Value {
         return (self.nodes[self.idx].tag & TAG_KIND_MASK) == TAG_NUMBER
     }
 
+    // True if this value is an integer token (`-?[0-9]+`) that fits in exact `i64`.
+    pub fn is_int(self) -> bool {
+        if self.idx < 0 {
+            return false
+        }
+        n := self.nodes[self.idx]
+        if (n.tag & TAG_KIND_MASK) != TAG_NUMBER || n.has_aux() {
+            return false
+        }
+        return parse_i64(node_slice(self.src, n)).is_ok()
+    }
+
+    // True if this value is a number token with `.` / `e`/`E` or outside `i64` range.
+    pub fn is_float(self) -> bool {
+        return self.is_number() && !self.is_int()
+    }
+
     pub fn is_string(self) -> bool {
         if self.idx < 0 {
             return false
@@ -751,7 +788,7 @@ impl Value {
         if k == TAG_FALSE {
             return false
         }
-        return Err(Error.at(.TypeMismatch, int(n.start)))
+        return Err(Error.at(.TypeMismatch, n.start_offset()).with_src(self.src))
     }
 
     pub fn as_i64(self) -> Result[i64, Error] {
@@ -759,13 +796,17 @@ impl Value {
             return Err(Error.at(.TypeMismatch, 0))
         }
         n := self.nodes[self.idx]
+        off := n.start_offset()
         if (n.tag & TAG_KIND_MASK) != TAG_NUMBER {
-            return Err(Error.at(.TypeMismatch, int(n.start)))
+            return Err(Error.at(.TypeMismatch, off).with_src(self.src))
         }
         if n.has_aux() {
-            return Err(Error.at(.TypeMismatch, int(n.start)))
+            return Err(Error.at(.TypeMismatch, off).with_src(self.src))
         }
-        return parse_i64(node_slice(self.src, n))
+        v := parse_i64(node_slice(self.src, n)) or e {
+            return Err(Error.at(e.kind, off).with_src(self.src))
+        }
+        return v
     }
 
     pub fn as_u64(self) -> Result[u64, Error] {
@@ -773,13 +814,17 @@ impl Value {
             return Err(Error.at(.TypeMismatch, 0))
         }
         n := self.nodes[self.idx]
+        off := n.start_offset()
         if (n.tag & TAG_KIND_MASK) != TAG_NUMBER {
-            return Err(Error.at(.TypeMismatch, int(n.start)))
+            return Err(Error.at(.TypeMismatch, off).with_src(self.src))
         }
         if n.has_aux() {
-            return Err(Error.at(.TypeMismatch, int(n.start)))
+            return Err(Error.at(.TypeMismatch, off).with_src(self.src))
         }
-        return parse_u64(node_slice(self.src, n))
+        v := parse_u64(node_slice(self.src, n)) or e {
+            return Err(Error.at(e.kind, off).with_src(self.src))
+        }
+        return v
     }
 
     pub fn as_f64(self) -> Result[f64, Error] {
@@ -787,10 +832,14 @@ impl Value {
             return Err(Error.at(.TypeMismatch, 0))
         }
         n := self.nodes[self.idx]
+        off := n.start_offset()
         if (n.tag & TAG_KIND_MASK) != TAG_NUMBER {
-            return Err(Error.at(.TypeMismatch, int(n.start)))
+            return Err(Error.at(.TypeMismatch, off).with_src(self.src))
         }
-        return parse_f64_valid(node_slice(self.src, n))
+        v := parse_f64_valid(node_slice(self.src, n)) or e {
+            return Err(Error.at(e.kind, off).with_src(self.src))
+        }
+        return v
     }
 
     // Returns the zero-copy `RawString` handle for a JSON string value.
@@ -800,7 +849,7 @@ impl Value {
         }
         n := self.nodes[self.idx]
         if (n.tag & TAG_KIND_MASK) != TAG_STRING {
-            return Err(Error.at(.TypeMismatch, int(n.start)))
+            return Err(Error.at(.TypeMismatch, n.start_offset()).with_src(self.src))
         }
         return RawString{bytes: node_slice(self.src, n), has_escapes: n.has_aux()}
     }

@@ -22,10 +22,13 @@ pub enum ErrorKind {
     DuplicateKey
 }
 
-// A parse or decode failure with its 0-based byte offset in the source input.
+// A parse or decode failure with 0-based byte offset and 1-based line/column.
+// Kept Copy and zero-allocation so `Result[T, Error]` never borrows source buffers or arenas.
 pub struct Error {
     pub kind: ErrorKind
     pub offset: int >= 0
+    pub line: int >= 1
+    pub col: int >= 1
 }
 
 // 1-based line and byte-column position computed on demand from source bytes.
@@ -34,9 +37,53 @@ pub struct LineCol {
     pub col: int >= 1
 }
 
+fn error_message(kind: ErrorKind) -> string {
+    return switch kind {
+        case .UnexpectedEof: "unexpected end of input"
+        case .UnexpectedByte: "unexpected byte"
+        case .TrailingData: "trailing data after JSON value"
+        case .InvalidEscape: "invalid string escape"
+        case .InvalidUnicodeEscape: "invalid \\uXXXX escape"
+        case .LoneSurrogate: "unpaired UTF-16 surrogate escape"
+        case .InvalidUtf8: "invalid UTF-8 sequence"
+        case .UnescapedControl: "unescaped control character in string"
+        case .InvalidNumber: "invalid JSON number"
+        case .NumberOverflow: "number out of range"
+        case .InvalidLiteral: "invalid JSON literal"
+        case .DepthLimit: "maximum nesting depth exceeded"
+        case .InputTooLarge: "JSON input exceeds 4 GiB tape limit"
+        case .BufferTooSmall: "caller buffer too small"
+        case .OutOfMemory: "out of memory"
+        case .TypeMismatch: "JSON value has unexpected type"
+        case .InvalidPointer: "invalid JSON Pointer"
+        case .DuplicateKey: "duplicate object key"
+    }
+}
+
 impl Error {
     pub fn at(kind: ErrorKind, offset: int >= 0) -> Error {
-        return Error{kind: kind, offset: offset}
+        return Error{
+            kind: kind,
+            offset: offset,
+            line: 1,
+            col: 1,
+        }
+    }
+
+    // Human-readable diagnostic message for this error kind.
+    pub fn message(self) -> string {
+        return error_message(self.kind)
+    }
+
+    // Populates 1-based `line` and `col` from `src` for `self.offset`.
+    pub fn with_src(self, src: []u8) -> Error {
+        lc := self.line_col(src)
+        return Error{
+            kind: self.kind,
+            offset: self.offset,
+            line: lc.line,
+            col: lc.col,
+        }
     }
 
     // Computes 1-based line and column for `self.offset` inside `src`.
@@ -47,10 +94,14 @@ impl Error {
         mut i := 0
         for i < limit {
             if src[i] == '\n' {
-                line += 1
+                if line < 2_147_483_647 {
+                    line += 1
+                }
                 col = 1
             } else {
-                col += 1
+                if col < 2_147_483_647 {
+                    col += 1
+                }
             }
             i += 1
         }
@@ -58,26 +109,7 @@ impl Error {
     }
 
     pub fn format(self, mut w: fmt.Writer) {
-        msg := switch self.kind {
-            case .UnexpectedEof: "unexpected end of input"
-            case .UnexpectedByte: "unexpected byte"
-            case .TrailingData: "trailing data after JSON value"
-            case .InvalidEscape: "invalid string escape"
-            case .InvalidUnicodeEscape: "invalid \\uXXXX escape"
-            case .LoneSurrogate: "unpaired UTF-16 surrogate escape"
-            case .InvalidUtf8: "invalid UTF-8 sequence"
-            case .UnescapedControl: "unescaped control character in string"
-            case .InvalidNumber: "invalid JSON number"
-            case .NumberOverflow: "number out of range"
-            case .InvalidLiteral: "invalid JSON literal"
-            case .DepthLimit: "maximum nesting depth exceeded"
-            case .InputTooLarge: "JSON input exceeds 4 GiB tape limit"
-            case .BufferTooSmall: "caller buffer too small"
-            case .OutOfMemory: "out of memory"
-            case .TypeMismatch: "JSON value has unexpected type"
-            case .InvalidPointer: "invalid JSON Pointer"
-            case .DuplicateKey: "duplicate object key"
-        }
-        w.write("json: {msg} at byte {self.offset}")
+        msg := self.message()
+        w.write("json: {msg} at {self.line}:{self.col} (byte {self.offset})")
     }
 }

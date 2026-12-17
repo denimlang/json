@@ -384,7 +384,7 @@ pub fn unescape(raw: []u8) -> Result[string, Error] {
         for i < raw.len && raw[i] != '\\' {
             i += 1
         }
-        if i > run_start {
+        if i > run_start && i <= raw.len {
             b.try_write(raw[run_start..i]) or _ {
                 return Err(Error.at(.OutOfMemory, run_start))
             }

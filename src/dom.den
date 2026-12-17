@@ -1,18 +1,23 @@
-// Self-contained owned JSON DOM tree backed by `[..]Dom` and insertion-ordered `Map[string, Dom]`.
+// Self-contained owned JSON DOM tree backed by `[..]Dom` and insertion-ordered `[..]DomField`.
 // Decoupled from the source buffer so callers can store, return, mutate, or clone parsed JSON freely.
-// Uses only fallible allocations (`try_push`, `try_set`, `try_reserve`), so it is safe under `oom = "error"`.
+// Distinguishes exact `Int(i64)` tokens (`-?[0-9]+` within i64 range) from `Float(f64)` tokens
+// (`.` or `e`/`E` or out-of-i64-range). Uses only fallible allocations (`oom = "error"` safe).
 
 use std.fmt
+
+pub struct DomField {
+    pub key: string
+    pub value: Dom
+}
 
 pub enum Dom {
     Null
     Bool(value: bool)
     Int(value: i64)
-    UInt(value: u64)
     Float(value: f64)
     String(value: string)
     Array(items: [..]Dom)
-    Object(fields: Map[string, Dom])
+    Object(fields: [..]DomField)
 }
 
 // Parses `src` into an owned `Dom` tree with default max depth (1024).
@@ -38,6 +43,7 @@ impl Value {
 
 fn node_to_dom(src: []u8, nodes: []Node, idx: int in 0..nodes.len) -> Result[Dom, Error] {
     n := nodes[idx]
+    n_off := n.start_offset()
     k := n.tag & TAG_KIND_MASK
     if k == TAG_NULL {
         return .Null
@@ -56,24 +62,23 @@ fn node_to_dom(src: []u8, nodes: []Node, idx: int in 0..nodes.len) -> Result[Dom
                     return .Int(i)
                 case Err(_):
             }
-            switch parse_u64(raw) {
-                case Ok(u):
-                    return .UInt(u)
-                case Err(_):
-            }
         }
-        f := parse_f64_valid(raw)?
+        f := parse_f64_valid(raw) or e {
+            return Err(Error.at(e.kind, n_off).with_src(src))
+        }
         return .Float(f)
     }
     if k == TAG_STRING {
         raw := node_slice(src, n)
         if !n.has_aux() {
             s := raw.raw_str().try_clone() or _ {
-                return Err(Error.at(.OutOfMemory, int(n.start)))
+                return Err(Error.at(.OutOfMemory, n_off).with_src(src))
             }
             return .String(own s)
         }
-        s := unescape(raw)?
+        s := unescape(raw) or e {
+            return Err(e.with_src(src))
+        }
         return .String(own s)
     }
     if k == TAG_ARRAY {
@@ -83,7 +88,7 @@ fn node_to_dom(src: []u8, nodes: []Node, idx: int in 0..nodes.len) -> Result[Dom
         for cur < end && cur < nodes.len {
             elem := node_to_dom(src, nodes, cur)?
             items.try_push(own elem) or _ {
-                return Err(Error.at(.OutOfMemory, int(n.start)))
+                return Err(Error.at(.OutOfMemory, n_off).with_src(src))
             }
             nxt := int(nodes[cur].next)
             if nxt <= cur {
@@ -94,7 +99,7 @@ fn node_to_dom(src: []u8, nodes: []Node, idx: int in 0..nodes.len) -> Result[Dom
         return .Array(own items)
     }
     if k == TAG_OBJECT {
-        mut fields := Map{}
+        mut fields := list()
         end := int(n.next)
         mut cur := idx + 1
         for cur < end && cur < nodes.len {
@@ -103,18 +108,34 @@ fn node_to_dom(src: []u8, nodes: []Node, idx: int in 0..nodes.len) -> Result[Dom
                 break
             }
             k_node := nodes[cur]
+            k_off := k_node.start_offset()
             k_raw := node_slice(src, k_node)
             mut key := ""
             if !k_node.has_aux() {
                 key = k_raw.raw_str().try_clone() or _ {
-                    return Err(Error.at(.OutOfMemory, int(k_node.start)))
+                    return Err(Error.at(.OutOfMemory, k_off).with_src(src))
                 }
             } else {
-                key = unescape(k_raw)?
+                key = unescape(k_raw) or e {
+                    return Err(e.with_src(src))
+                }
             }
             val := node_to_dom(src, nodes, val_idx)?
-            fields.try_set(own key, own val) or _ {
-                return Err(Error.at(.OutOfMemory, int(k_node.start)))
+            mut existing := -1
+            mut fi := 0
+            for fi < fields.len {
+                if fields[fi].key == key {
+                    existing = fi
+                    break
+                }
+                fi += 1
+            }
+            if existing >= 0 && existing < fields.len {
+                fields[existing].value = own val
+            } else {
+                fields.try_push(DomField{key: own key, value: own val}) or _ {
+                    return Err(Error.at(.OutOfMemory, k_off).with_src(src))
+                }
             }
             nxt := int(nodes[val_idx].next)
             if nxt <= val_idx {
@@ -135,6 +156,56 @@ impl Dom {
         }
     }
 
+    pub fn is_bool(self) -> bool {
+        return switch self {
+            case .Bool(_): true
+            default: false
+        }
+    }
+
+    pub fn is_int(self) -> bool {
+        return switch self {
+            case .Int(_): true
+            default: false
+        }
+    }
+
+    pub fn is_float(self) -> bool {
+        return switch self {
+            case .Float(_): true
+            default: false
+        }
+    }
+
+    pub fn is_number(self) -> bool {
+        return switch self {
+            case .Int(_): true
+            case .Float(_): true
+            default: false
+        }
+    }
+
+    pub fn is_string(self) -> bool {
+        return switch self {
+            case .String(_): true
+            default: false
+        }
+    }
+
+    pub fn is_array(self) -> bool {
+        return switch self {
+            case .Array(_): true
+            default: false
+        }
+    }
+
+    pub fn is_object(self) -> bool {
+        return switch self {
+            case .Object(_): true
+            default: false
+        }
+    }
+
     pub fn as_bool(self) -> Option[bool] {
         return switch self {
             case .Bool(v): v
@@ -142,6 +213,7 @@ impl Dom {
         }
     }
 
+    // Returns exact `i64` for `Int` values only; returns `None` for `Float` and non-numbers.
     pub fn as_i64(self) -> Option[i64] {
         return switch self {
             case .Int(v): v
@@ -149,19 +221,19 @@ impl Dom {
         }
     }
 
+    // Returns exact `u64` for non-negative `Int` values.
     pub fn as_u64(self) -> Option[u64] {
         return switch self {
-            case .UInt(v): v
             case .Int(v): if v >= 0 then u64(v) else None
             default: None
         }
     }
 
+    // Returns `f64` for both `Float` and `Int` values seamlessly.
     pub fn as_f64(self) -> Option[f64] {
         return switch self {
             case .Float(v): v
             case .Int(v): f64(v)
-            case .UInt(v): f64(v)
             default: None
         }
     }
@@ -170,6 +242,56 @@ impl Dom {
         return switch self {
             case .String(s): s
             default: None
+        }
+    }
+
+    pub fn as_array(self) -> Option[[]Dom] {
+        return switch self {
+            case .Array(items): items
+            default: None
+        }
+    }
+
+    pub fn as_object(self) -> Option[[]DomField] {
+        return switch self {
+            case .Object(fields): fields
+            default: None
+        }
+    }
+
+    // Looks up an object field by exact key name, returning a cloned `Dom` value.
+    pub fn try_get(self, key: string) -> Result[Option[Dom], Error] {
+        switch self {
+            case .Object(fields):
+                mut i := 0
+                for i < fields.len {
+                    if fields[i].key == key {
+                        cloned := fields[i].value.try_clone() or _ {
+                            return Err(Error.at(.OutOfMemory, 0))
+                        }
+                        return cloned
+                    }
+                    i += 1
+                }
+                return None
+            default:
+                return None
+        }
+    }
+
+    // Looks up an array element by 0-based index, returning a cloned `Dom` value.
+    pub fn try_at(self, index: int >= 0) -> Result[Option[Dom], Error] {
+        switch self {
+            case .Array(items):
+                if index < items.len {
+                    cloned := items[index].try_clone() or _ {
+                        return Err(Error.at(.OutOfMemory, 0))
+                    }
+                    return cloned
+                }
+                return None
+            default:
+                return None
         }
     }
 
@@ -191,8 +313,6 @@ impl Dom {
                 w.write(if v then "true" else "false")
             case .Int(v):
                 w.write("{v}")
-            case .UInt(v):
-                w.write("{v}")
             case .Float(v):
                 w.write("{v}")
             case .String(s):
@@ -211,14 +331,14 @@ impl Dom {
             case .Object(fields):
                 w.write_byte('{')
                 mut first := true
-                for k, v in fields {
+                for entry in fields {
                     if !first {
                         w.write_byte(',')
                     }
                     first = false
-                    write_json_quoted(k, mut w)
+                    write_json_quoted(entry.key, mut w)
                     w.write_byte(':')
-                    format_dom_nested(v, mut w)
+                    format_dom_nested(entry.value, mut w)
                 }
                 w.write_byte('}')
         }

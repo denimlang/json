@@ -77,6 +77,13 @@ pub fn validate(src: []u8) -> Result[void, Error] {
 
 // Strictly validates `src` as a single RFC 8259 JSON value with a custom maximum nesting depth.
 pub fn validate_with_depth(src: []u8, max_depth: int in 1..=DEFAULT_MAX_DEPTH) -> Result[void, Error] {
+    validate_core(src, max_depth) or e {
+        return Err(e.with_src(src))
+    }
+    return
+}
+
+fn validate_core(src: []u8, max_depth: int in 1..=DEFAULT_MAX_DEPTH) -> Result[void, Error] {
     mut stack := DepthStack.new()
     mut pos := skip_ws(src, 0)
     if pos >= src.len {

@@ -175,7 +175,7 @@ fn parse_f64_valid(raw: []u8) -> Result[f64, Error] {
     if digit_count >= 1 && digit_count <= 15 {
         if !(raw[i] == '0' && digit_count > 1) {
             // Up to 15 decimal digits fits strictly below 10^15 < 2^50 < 2^64.
-            mut acc := w64(0)
+            mut acc := 0
             mut pure_int := true
             mut k := i
             for k < raw.len {
@@ -184,7 +184,7 @@ fn parse_f64_valid(raw: []u8) -> Result[f64, Error] {
                     pure_int = false
                     break
                 }
-                acc = acc * 10 + w64(b - '0')
+                acc = w64(10) * acc + w64(b - '0')
                 k += 1
             }
             if pure_int {

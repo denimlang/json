@@ -1,9 +1,62 @@
-// On-demand O(1) object key index backed by Denim's insertion-ordered `Map`.
+// On-demand O(1) object key index backed by an open-addressing hash table.
 // Keeps the 16-byte flat-tape parser untouched at full speed and zero-alloc,
 // while giving callers O(1) repeated lookups on large JSON objects.
 
+struct IndexEntry {
+    key: string
+    hash: w64
+    val_idx: int >= 0
+}
+
 pub struct ObjectIndex {
-    entries: Map[string, int >= 0]
+    entries: [..]IndexEntry
+    buckets: [..]int
+}
+
+fn fnv1a_hash(s: string) -> w64 {
+    b := []u8(s)
+    mut h := 14695981039346656037
+    mut i := 0
+    for i < b.len {
+        h = (h ^ w64(b[i])) * 1099511628211
+        i += 1
+    }
+    return h
+}
+
+fn next_pow2_cap(n: int >= 0) -> int >= 8 {
+    mut cap := 8
+    for cap < 1_073_741_824 && cap / 2 < n {
+        cap += cap
+    }
+    return cap
+}
+
+fn bucket_slot(hash: w64, len: int > 0) -> int in 0..len {
+    u := u64(hash) % u64(len)
+    return int(u)
+}
+
+fn find_entry(entries: []IndexEntry, buckets: []int, key: string, hash: w64) -> Option[int in 0..entries.len] {
+    if buckets.len == 0 || entries.len == 0 {
+        return None
+    }
+    mut slot := bucket_slot(hash, buckets.len)
+    mut probes := 0
+    for probes < buckets.len {
+        idx := buckets[slot]
+        if idx < 0 {
+            return None
+        }
+        if idx < entries.len {
+            if entries[idx].hash == hash && entries[idx].key == key {
+                return idx
+            }
+        }
+        slot = if slot + 1 < buckets.len then slot + 1 else 0
+        probes += 1
+    }
+    return None
 }
 
 impl ObjectIndex {
@@ -13,16 +66,21 @@ impl ObjectIndex {
     }
 
     pub fn is_empty(self) -> bool {
-        return self.entries.is_empty()
+        return self.entries.len == 0
     }
 
     pub fn contains(self, key: string) -> bool {
-        return self.entries.contains(key)
+        h := fnv1a_hash(key)
+        return find_entry(self.entries, self.buckets, key, h) != None
     }
 
     // O(1) lookup of `key` inside the `obj` that this index was built from.
     pub fn get(self, obj: Value, key: string) -> Option[Value] {
-        idx := self.entries.get(key) or { return None }
+        h := fnv1a_hash(key)
+        entry_idx := find_entry(self.entries, self.buckets, key, h) or {
+            return None
+        }
+        idx := self.entries[entry_idx].val_idx
         if idx < 0 || idx >= obj.nodes.len {
             return None
         }
@@ -48,16 +106,34 @@ impl Value {
             return Err(Error.at(.TypeMismatch, 0))
         }
         n := self.nodes[self.idx]
+        n_off := n.start_offset()
         if (n.tag & TAG_KIND_MASK) != TAG_OBJECT {
-            return Err(Error.at(.TypeMismatch, int(n.start)))
+            return Err(Error.at(.TypeMismatch, n_off).with_src(self.src))
         }
-        mut entries := Map{}
         n_fields := self.count()
-        if n_fields > 0 {
-            entries.try_reserve(n_fields) or _ {
-                return Err(Error.at(.OutOfMemory, int(n.start)))
-            }
+        mut entries := list()
+        mut buckets := list()
+        if n_fields == 0 {
+            return ObjectIndex{entries: own entries, buckets: own buckets}
         }
+        entries.try_reserve(n_fields) or _ {
+            return Err(Error.at(.OutOfMemory, n_off).with_src(self.src))
+        }
+        bcap := next_pow2_cap(n_fields)
+        buckets.try_reserve(bcap) or _ {
+            return Err(Error.at(.OutOfMemory, n_off).with_src(self.src))
+        }
+        mut bi := 0
+        for bi < bcap {
+            buckets.try_push(-1) or _ {
+                return Err(Error.at(.OutOfMemory, n_off).with_src(self.src))
+            }
+            bi += 1
+        }
+        if buckets.len == 0 {
+            return ObjectIndex{entries: own entries, buckets: own buckets}
+        }
+
         end := int(n.next)
         mut cur := self.idx + 1
         for cur < end && cur < self.nodes.len {
@@ -66,20 +142,40 @@ impl Value {
                 break
             }
             k_node := self.nodes[cur]
+            k_off := k_node.start_offset()
             raw := node_slice(self.src, k_node)
             mut key := ""
             if !k_node.has_aux() {
                 key = raw.raw_str().try_clone() or _ {
-                    return Err(Error.at(.OutOfMemory, int(k_node.start)))
+                    return Err(Error.at(.OutOfMemory, k_off).with_src(self.src))
                 }
             } else {
-                key = unescape(raw)?
+                key = unescape(raw) or e {
+                    return Err(e.with_src(self.src))
+                }
             }
-            if reject_duplicates && entries.contains(key) {
-                return Err(Error.at(.DuplicateKey, int(k_node.start)))
-            }
-            entries.try_set(own key, val_idx) or _ {
-                return Err(Error.at(.OutOfMemory, int(k_node.start)))
+            h := fnv1a_hash(key)
+            if existing := find_entry(entries, buckets, key, h) {
+                if reject_duplicates {
+                    return Err(Error.at(.DuplicateKey, k_off).with_src(self.src))
+                }
+                entries[existing].val_idx = val_idx
+            } else {
+                new_idx := entries.len
+                entries.try_push(IndexEntry{key: own key, hash: h, val_idx: val_idx}) or _ {
+                    return Err(Error.at(.OutOfMemory, k_off).with_src(self.src))
+                }
+                blen := buckets.len
+                mut slot := bucket_slot(h, blen)
+                for _ in 0..blen {
+                    if slot < buckets.len {
+                        if buckets[slot] < 0 {
+                            buckets[slot] = new_idx
+                            break
+                        }
+                    }
+                    slot = if slot + 1 < blen then slot + 1 else 0
+                }
             }
             nxt := int(self.nodes[val_idx].next)
             if nxt <= val_idx {
@@ -87,6 +183,6 @@ impl Value {
             }
             cur = nxt
         }
-        return ObjectIndex{entries: own entries}
+        return ObjectIndex{entries: own entries, buckets: own buckets}
     }
 }

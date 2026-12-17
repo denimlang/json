@@ -233,22 +233,27 @@ impl Reader {
 
     // Enters a JSON object (`{`). Drive fields with `next_key()` until it returns `None`.
     pub fn begin_object(mut self) -> Result[void, Error] {
+        md := self.max_depth
         pos := skip_ws(self.src, self.pos)
         if pos >= self.src.len {
             self.pos = pos
-            return Err(Error.at(.UnexpectedEof, pos))
+            return Err(Error.at(.UnexpectedEof, pos).with_src(self.src))
         }
         if self.src[pos] != '{' {
             self.pos = pos
-            return Err(Error.at(.TypeMismatch, pos))
+            return Err(Error.at(.TypeMismatch, pos).with_src(self.src))
         }
         d := self.stack.depth
-        self.stack.push(true, self.max_depth, pos)?
+        self.stack.push(true, md, pos) or e {
+            self.max_depth = md
+            return Err(e.with_src(self.src))
+        }
         if d < DEFAULT_MAX_DEPTH {
             word := d >> 6
             bit := w64(1) << w64(d % 64)
             self.seen[word] = self.seen[word] & (~bit)
         }
+        self.max_depth = md
         self.pos = pos + 1
         return
     }
@@ -306,22 +311,27 @@ impl Reader {
 
     // Enters a JSON array (`[`). Drive elements with `next_element()` until it returns `false`.
     pub fn begin_array(mut self) -> Result[void, Error] {
+        md := self.max_depth
         pos := skip_ws(self.src, self.pos)
         if pos >= self.src.len {
             self.pos = pos
-            return Err(Error.at(.UnexpectedEof, pos))
+            return Err(Error.at(.UnexpectedEof, pos).with_src(self.src))
         }
         if self.src[pos] != '[' {
             self.pos = pos
-            return Err(Error.at(.TypeMismatch, pos))
+            return Err(Error.at(.TypeMismatch, pos).with_src(self.src))
         }
         d := self.stack.depth
-        self.stack.push(false, self.max_depth, pos)?
+        self.stack.push(false, md, pos) or e {
+            self.max_depth = md
+            return Err(e.with_src(self.src))
+        }
         if d < DEFAULT_MAX_DEPTH {
             word := d >> 6
             bit := w64(1) << w64(d % 64)
             self.seen[word] = self.seen[word] & (~bit)
         }
+        self.max_depth = md
         self.pos = pos + 1
         return
     }

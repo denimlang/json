@@ -1,43 +1,85 @@
 use std.mem
+use std.strings
 
-fn assert_err_kind[T](res: Result[T, Error], want: ErrorKind) {
+fn assert_err_kind[T](res: Result[T, Error], want: ErrorKind) -> Result[void, Error] {
     switch res {
         case Ok(_):
-            panic("expected error, got Ok")
+            return Err(Error.at(.TypeMismatch, 0))
         case Err(e):
             if e.kind != want {
-                panic("unexpected error kind: {e}")
+                return Err(e)
             }
+            return
     }
 }
 
-fn assert_void_err(res: Result[void, Error], want: ErrorKind) {
+fn assert_void_err(res: Result[void, Error], want: ErrorKind) -> Result[void, Error] {
     switch res {
         case Ok:
-            panic("expected error, got Ok")
+            return Err(Error.at(.TypeMismatch, 0))
         case Err(e):
             if e.kind != want {
-                panic("unexpected error kind: {e}")
+                return Err(e)
             }
+            return
     }
 }
 
-fn assert_ptr_err(res: Result[Option[Value], Error], want: ErrorKind) {
+fn assert_ptr_err(res: Result[Option[Value], Error], want: ErrorKind) -> Result[void, Error] {
     switch res {
         case Ok(_):
-            panic("expected error, got Ok")
+            return Err(Error.at(.TypeMismatch, 0))
         case Err(e):
             if e.kind != want {
-                panic("unexpected error kind: {e}")
+                return Err(e)
             }
+            return
     }
 }
 
-fn assert_invalid(src: []u8, want: ErrorKind) {
-    assert_void_err(validate(src), want)
-    assert_err_kind(parse(src), want)
+fn assert_invalid(src: []u8, want: ErrorKind) -> Result[void, Error] {
+    assert_void_err(validate(src), want)?
+    assert_err_kind(parse(src), want)?
     mut buf := [64]Node{}
-    assert_err_kind(parse_into(src, mut buf), want)
+    assert_err_kind(parse_into(src, mut buf), want)?
+    return
+}
+
+fn dom_get_req(d: Dom, key: string) -> Result[Dom, Error] {
+    opt := d.try_get(key)?
+    val := opt or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    return Ok(val)
+}
+
+fn dom_at_req(d: Dom, idx: int >= 0) -> Result[Dom, Error] {
+    opt := d.try_at(idx)?
+    val := opt or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    return Ok(val)
+}
+
+fn dom_keys_csv(d: Dom) -> Result[string, Error] {
+    fields := d.as_object() or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    mut out := [..]u8{}
+    mut first := true
+    for f in fields {
+        if !first {
+            out.try_push(',') or _ {
+                return Err(Error.at(.OutOfMemory, 0))
+            }
+        }
+        first = false
+        out.try_append([]u8(f.key)) or _ {
+            return Err(Error.at(.OutOfMemory, 0))
+        }
+    }
+    sb := strings.Builder{buf: own out}
+    return Ok(sb.finish())
 }
 
 test "rfc8259 root scalars and whitespace under Alloc.none" {
@@ -56,86 +98,90 @@ test "rfc8259 root scalars and whitespace under Alloc.none" {
 
         mut buf := [8]Node{}
         n := parse_into("  -42  ", mut buf)?
-        assert(n == 1)
-        root := tape_root("  -42  ", buf[0..n]) or { panic("missing root") }
-        assert(root.kind() == .Number)
-        assert(root.as_i64()? == -42)
-        assert(root.as_f64()? == -42.0)
+        test assert(n == 1)
+        root := tape_root("  -42  ", buf[0..n]) or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
+        test assert(root.kind() == .Number)
+        tv_1 := root.as_i64()?
+        test assert(tv_1 == -42)
+        tv_2 := root.as_f64()?
+        test assert(tv_2 == -42.0)
     }
 }
 
 test "rfc8259 strict rejections across validate, parse, and parse_into" {
     // Empty and whitespace
-    assert_invalid("", .UnexpectedEof)
-    assert_invalid("   \t\r\n  ", .UnexpectedEof)
+    assert_invalid("", .UnexpectedEof)?
+    assert_invalid("   \t\r\n  ", .UnexpectedEof)?
 
     // Trailing data
-    assert_invalid("1 2", .TrailingData)
-    assert_invalid(`{}[]`, .TrailingData)
-    assert_invalid("true false", .TrailingData)
-    assert_invalid(`"a""b"`, .TrailingData)
+    assert_invalid("1 2", .TrailingData)?
+    assert_invalid(`{}[]`, .TrailingData)?
+    assert_invalid("true false", .TrailingData)?
+    assert_invalid(`"a""b"`, .TrailingData)?
 
     // Container syntax
-    assert_invalid("[1,]", .UnexpectedByte)
-    assert_invalid(`{"a":1,}`, .UnexpectedByte)
-    assert_invalid("[,1]", .UnexpectedByte)
-    assert_invalid(`{,"a":1}`, .UnexpectedByte)
-    assert_invalid(`{"a" 1}`, .UnexpectedByte)
-    assert_invalid(`{"a":}`, .UnexpectedByte)
-    assert_invalid("[1 2]", .UnexpectedByte)
-    assert_invalid(`{1:2}`, .UnexpectedByte)
-    assert_invalid(`{a:1}`, .UnexpectedByte)
-    assert_invalid(`[}`, .UnexpectedByte)
-    assert_invalid(`{]`, .UnexpectedByte)
-    assert_invalid("[[1]", .UnexpectedEof)
-    assert_invalid("[1]]", .TrailingData)
-    assert_invalid(`{`, .UnexpectedEof)
-    assert_invalid("[", .UnexpectedEof)
+    assert_invalid("[1,]", .UnexpectedByte)?
+    assert_invalid(`{"a":1,}`, .UnexpectedByte)?
+    assert_invalid("[,1]", .UnexpectedByte)?
+    assert_invalid(`{,"a":1}`, .UnexpectedByte)?
+    assert_invalid(`{"a" 1}`, .UnexpectedByte)?
+    assert_invalid(`{"a":}`, .UnexpectedByte)?
+    assert_invalid("[1 2]", .UnexpectedByte)?
+    assert_invalid(`{1:2}`, .UnexpectedByte)?
+    assert_invalid(`{a:1}`, .UnexpectedByte)?
+    assert_invalid(`[}`, .UnexpectedByte)?
+    assert_invalid(`{]`, .UnexpectedByte)?
+    assert_invalid("[[1]", .UnexpectedEof)?
+    assert_invalid("[1]]", .TrailingData)?
+    assert_invalid(`{`, .UnexpectedEof)?
+    assert_invalid("[", .UnexpectedEof)?
 
     // Numbers
-    assert_invalid("+1", .UnexpectedByte)
-    assert_invalid(".5", .UnexpectedByte)
-    assert_invalid("1.", .InvalidNumber)
-    assert_invalid("01", .TrailingData)
-    assert_invalid("-01", .TrailingData)
-    assert_invalid("-", .InvalidNumber)
-    assert_invalid("1e", .InvalidNumber)
-    assert_invalid("1e+", .InvalidNumber)
-    assert_invalid("1e-", .InvalidNumber)
-    assert_invalid("1.e5", .InvalidNumber)
-    assert_invalid("1.2.3", .TrailingData)
-    assert_invalid("NaN", .UnexpectedByte)
-    assert_invalid("Infinity", .UnexpectedByte)
-    assert_invalid("-Infinity", .InvalidNumber)
+    assert_invalid("+1", .UnexpectedByte)?
+    assert_invalid(".5", .UnexpectedByte)?
+    assert_invalid("1.", .InvalidNumber)?
+    assert_invalid("01", .TrailingData)?
+    assert_invalid("-01", .TrailingData)?
+    assert_invalid("-", .InvalidNumber)?
+    assert_invalid("1e", .InvalidNumber)?
+    assert_invalid("1e+", .InvalidNumber)?
+    assert_invalid("1e-", .InvalidNumber)?
+    assert_invalid("1.e5", .InvalidNumber)?
+    assert_invalid("1.2.3", .TrailingData)?
+    assert_invalid("NaN", .UnexpectedByte)?
+    assert_invalid("Infinity", .UnexpectedByte)?
+    assert_invalid("-Infinity", .InvalidNumber)?
 
     // Literals
-    assert_invalid("tru", .InvalidLiteral)
-    assert_invalid("trux", .InvalidLiteral)
-    assert_invalid("fals", .InvalidLiteral)
-    assert_invalid("nul", .InvalidLiteral)
-    assert_invalid("True", .UnexpectedByte)
-    assert_invalid("NULL", .UnexpectedByte)
+    assert_invalid("tru", .InvalidLiteral)?
+    assert_invalid("trux", .InvalidLiteral)?
+    assert_invalid("fals", .InvalidLiteral)?
+    assert_invalid("nul", .InvalidLiteral)?
+    assert_invalid("True", .UnexpectedByte)?
+    assert_invalid("NULL", .UnexpectedByte)?
 
     // Strings and escapes
-    assert_invalid(`"unterminated`, .UnexpectedEof)
-    assert_invalid(`"\a"`, .InvalidEscape)
-    assert_invalid(`"\x20"`, .InvalidEscape)
-    assert_invalid(`"\'"`, .InvalidEscape)
-    assert_invalid(`"\u123"`, .InvalidUnicodeEscape)
-    assert_invalid(`"\u123G"`, .InvalidUnicodeEscape)
-    assert_invalid(`"\uD800"`, .LoneSurrogate)
-    assert_invalid(`"\uD800abc"`, .LoneSurrogate)
-    assert_invalid(`"\uD800\u0041"`, .LoneSurrogate)
-    assert_invalid(`"\uDC00"`, .LoneSurrogate)
-    assert_invalid(`"\uDC00\uD800"`, .LoneSurrogate)
+    assert_invalid(`"unterminated`, .UnexpectedEof)?
+    assert_invalid(`"\a"`, .InvalidEscape)?
+    assert_invalid(`"\x20"`, .InvalidEscape)?
+    assert_invalid(`"\'"`, .InvalidEscape)?
+    assert_invalid(`"\u123"`, .InvalidUnicodeEscape)?
+    assert_invalid(`"\u123G"`, .InvalidUnicodeEscape)?
+    assert_invalid(`"\uD800"`, .LoneSurrogate)?
+    assert_invalid(`"\uD800abc"`, .LoneSurrogate)?
+    assert_invalid(`"\uD800\u0041"`, .LoneSurrogate)?
+    assert_invalid(`"\uDC00"`, .LoneSurrogate)?
+    assert_invalid(`"\uDC00\uD800"`, .LoneSurrogate)?
 
     // Unescaped control bytes in strings (0x00, 0x0A, 0x1F)
     ctrl_nul := [u8('"'), 0x00, '"']
     ctrl_lf := [u8('"'), 0x0A, '"']
     ctrl_us := [u8('"'), 0x1F, '"']
-    assert_invalid(ctrl_nul, .UnescapedControl)
-    assert_invalid(ctrl_lf, .UnescapedControl)
-    assert_invalid(ctrl_us, .UnescapedControl)
+    assert_invalid(ctrl_nul, .UnescapedControl)?
+    assert_invalid(ctrl_lf, .UnescapedControl)?
+    assert_invalid(ctrl_us, .UnescapedControl)?
 
     // Invalid raw UTF-8 inside strings
     bad_overlong := [u8('"'), 0xC0, 0x80, '"']
@@ -143,64 +189,94 @@ test "rfc8259 strict rejections across validate, parse, and parse_into" {
     bad_surrogate_utf8 := [u8('"'), 0xED, 0xA0, 0x80, '"']
     bad_trunc := [u8('"'), 0xE2, 0x82, '"']
     bad_high := [u8('"'), 0xF4, 0x90, 0x80, 0x80, '"']
-    assert_invalid(bad_overlong, .InvalidUtf8)
-    assert_invalid(bad_cont, .InvalidUtf8)
-    assert_invalid(bad_surrogate_utf8, .InvalidUtf8)
-    assert_invalid(bad_trunc, .InvalidUtf8)
-    assert_invalid(bad_high, .InvalidUtf8)
+    assert_invalid(bad_overlong, .InvalidUtf8)?
+    assert_invalid(bad_cont, .InvalidUtf8)?
+    assert_invalid(bad_surrogate_utf8, .InvalidUtf8)?
+    assert_invalid(bad_trunc, .InvalidUtf8)?
+    assert_invalid(bad_high, .InvalidUtf8)?
 }
 
 test "numbers boundary values i64, u64, f64" {
     src := `[0, -0, 9223372036854775807, -9223372036854775808, 18446744073709551615, 9223372036854775808, 18446744073709551616, 3.141592653589793, 1e-10, 1e400]`
     doc := parse(src)?
     root := doc.root(src)
-    assert(root.count() == 10)
+    test assert(root.count() == 10)
 
-    v0 := root.at(0) or { panic("0") }
-    assert(v0.as_i64()? == 0)
-    assert(v0.as_u64()? == 0)
-    assert(v0.as_f64()? == 0.0)
+    v0 := root.at(0) or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    tv_3 := v0.as_i64()?
+    test assert(tv_3 == 0)
+    tv_4 := v0.as_u64()?
+    test assert(tv_4 == 0)
+    tv_5 := v0.as_f64()?
+    test assert(tv_5 == 0.0)
 
-    v1 := root.at(1) or { panic("1") }
-    assert(v1.as_i64()? == 0)
-    assert(v1.as_f64()? == 0.0)
+    v1 := root.at(1) or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    tv_6 := v1.as_i64()?
+    test assert(tv_6 == 0)
+    tv_7 := v1.as_f64()?
+    test assert(tv_7 == 0.0)
 
-    v2 := root.at(2) or { panic("2") }
-    assert(v2.as_i64()? == 9223372036854775807)
+    v2 := root.at(2) or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    tv_8 := v2.as_i64()?
+    test assert(tv_8 == 9223372036854775807)
 
-    v3 := root.at(3) or { panic("3") }
-    assert(v3.as_i64()? == i64(-9223372036854775807) - i64(1))
-    assert_err_kind(v3.as_u64(), .NumberOverflow)
+    v3 := root.at(3) or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    tv_9 := v3.as_i64()?
+    test assert(tv_9 == i64(-9223372036854775807) - i64(1))
+    assert_err_kind(v3.as_u64(), .NumberOverflow)?
 
-    v4 := root.at(4) or { panic("4") }
-    assert(v4.as_u64()? == 18446744073709551615)
-    assert_err_kind(v4.as_i64(), .NumberOverflow)
+    v4 := root.at(4) or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    tv_10 := v4.as_u64()?
+    test assert(tv_10 == 18446744073709551615)
+    assert_err_kind(v4.as_i64(), .NumberOverflow)?
 
-    v5 := root.at(5) or { panic("5") }
-    assert_err_kind(v5.as_i64(), .NumberOverflow)
-    assert(v5.as_u64()? == 9223372036854775808)
+    v5 := root.at(5) or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    assert_err_kind(v5.as_i64(), .NumberOverflow)?
+    tv_11 := v5.as_u64()?
+    test assert(tv_11 == 9223372036854775808)
 
-    v6 := root.at(6) or { panic("6") }
-    assert_err_kind(v6.as_u64(), .NumberOverflow)
+    v6 := root.at(6) or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    assert_err_kind(v6.as_u64(), .NumberOverflow)?
 
-    v7 := root.at(7) or { panic("7") }
-    assert_err_kind(v7.as_i64(), .TypeMismatch)
+    v7 := root.at(7) or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    assert_err_kind(v7.as_i64(), .TypeMismatch)?
     f7 := v7.as_f64()?
-    assert(f7 > 3.14159265 && f7 < 3.14159266)
+    test assert(f7 > 3.14159265 && f7 < 3.14159266)
 
-    v8 := root.at(8) or { panic("8") }
+    v8 := root.at(8) or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
     f8 := v8.as_f64()?
-    assert(f8 > 0.99e-10 && f8 < 1.01e-10)
+    test assert(f8 > 0.99e-10 && f8 < 1.01e-10)
 
-    v9 := root.at(9) or { panic("9") }
-    assert_err_kind(v9.as_f64(), .NumberOverflow)
+    v9 := root.at(9) or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    assert_err_kind(v9.as_f64(), .NumberOverflow)?
 
     // Strict public parse_f64 rejects non-RFC-8259 inputs
-    assert_err_kind(parse_f64("+1"), .InvalidNumber)
-    assert_err_kind(parse_f64(".5"), .InvalidNumber)
-    assert_err_kind(parse_f64("01"), .InvalidNumber)
-    assert_err_kind(parse_f64("NaN"), .InvalidNumber)
-    assert(parse_f64("123456789012345")? == 123456789012345.0)
+    assert_err_kind(parse_f64("+1"), .InvalidNumber)?
+    assert_err_kind(parse_f64(".5"), .InvalidNumber)?
+    assert_err_kind(parse_f64("01"), .InvalidNumber)?
+    assert_err_kind(parse_f64("NaN"), .InvalidNumber)?
+    tv_12 := parse_f64("123456789012345")?
+    test assert(tv_12 == 123456789012345.0)
 }
 
 test "strings escapes, utf8, and utf16 surrogate pairs" {
@@ -208,45 +284,57 @@ test "strings escapes, utf8, and utf16 surrogate pairs" {
     doc := parse(src)?
     root := doc.root(src)
 
-    plain := root.get("plain") or { panic("plain") }
+    plain := root.get("plain") or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
     pv := plain.as_str_view()?
     ps := plain.as_str()?
-    assert(pv == "hello")
-    assert(ps == "hello")
+    test assert(pv == "hello")
+    test assert(ps == "hello")
 
-    esc := root.get("esc") or { panic("esc") }
+    esc := root.get("esc") or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
     ev_view := esc.as_str_view()?
     es := esc.as_str()?
-    assert(ev_view == None)
+    test assert(ev_view == None)
     want_esc := [
         u8('a'), '"', 'b', '\\', 'c', '/', 'd',
         0x08, 'e', 0x0C, 'f', '\n', 'g', '\r', 'h', '\t', 'i',
     ]
-    assert(bytes_eq(es, want_esc))
+    test assert(bytes_eq(es, want_esc))
 
-    bmp := root.get("bmp") or { panic("bmp") }
+    bmp := root.get("bmp") or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
     bs := bmp.as_str()?
-    assert(bs == "Aé中")
+    test assert(bs == "Aé中")
 
-    emoji := root.get("emoji") or { panic("emoji") }
+    emoji := root.get("emoji") or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
     ems := emoji.as_str()?
-    assert(ems == "😀𝄞")
+    test assert(ems == "😀𝄞")
 
-    utf8_v := root.get("utf8") or { panic("utf8") }
+    utf8_v := root.get("utf8") or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
     uv := utf8_v.as_str_view()?
-    assert(uv == "café 中 🚀")
+    test assert(uv == "café 中 🚀")
 
     // Zero-alloc lookup matching an escaped JSON key!
     with Alloc = mem.none {
-        ev := root.get("esc_key") or { panic("esc_key") }
+        ev := root.get("esc_key") or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
         ev_n := ev.as_i64()?
-        assert(ev_n == 99)
+        test assert(ev_n == 99)
 
         // Zero-alloc unescape_into
         mut out := [32]u8{}
         raw_emoji := emoji.as_raw_str()?
         n := raw_emoji.unescape_into(mut out)?
-        assert(bytes_eq(out[0..n], "😀𝄞"))
+        test assert(bytes_eq(out[0..n], "😀𝄞"))
         eq := raw_emoji.equals("😀𝄞")
         test assert(eq)
     }
@@ -257,40 +345,56 @@ test "tape navigation, O(1) skips, iterators, and raw_json under Alloc.none" {
         src := `{"skip":{"deep":[1,[2,{"x":true}],3]},"arr":[10,20,30],"flag":true,"nil":null}`
         mut buf := [32]Node{}
         n := parse_into(src, mut buf)?
-        root := tape_root(src, buf[0..n]) or { panic("root") }
+        root := tape_root(src, buf[0..n]) or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
 
-        assert(root.is_object() && !root.is_empty() && root.count() == 4)
+        test assert(root.is_object() && !root.is_empty() && root.count() == 4)
 
         // Jump right past nested `skip` subtree to `flag` and `nil`
-        flag := root.get("flag") or { panic("flag") }
-        assert(flag.is_bool() && flag.as_bool()?)
+        flag := root.get("flag") or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
+        flag_b := flag.as_bool()?
+        test assert(flag.is_bool() && flag_b)
 
-        nil_v := root.get("nil") or { panic("nil") }
-        assert(nil_v.is_null())
+        nil_v := root.get("nil") or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
+        test assert(nil_v.is_null())
 
-        skip_v := root.get("skip") or { panic("skip") }
-        assert(bytes_eq(skip_v.raw_json(), `{"deep":[1,[2,{"x":true}],3]}`))
+        skip_v := root.get("skip") or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
+        test assert(bytes_eq(skip_v.raw_json(), `{"deep":[1,[2,{"x":true}],3]}`))
 
         // Cursor `for` iteration over Array elements
-        arr := root.get("arr") or { panic("arr") }
-        assert(arr.is_array() && arr.count() == 3)
+        arr := root.get("arr") or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
+        test assert(arr.is_array() && arr.count() == 3)
         mut sum := i64(0)
         mut elems := arr.elements()
         for elem := elems.next() {
-            sum += elem.as_i64()?
+            en := elem.as_i64()?
+            if en >= 0 && en <= 100 && sum <= 1000 {
+                sum += en
+            }
         }
-        assert(sum == 60)
+        test assert(sum == 60)
 
         // Cursor `for` iteration over Object fields
         mut keys_seen := 0
         mut fields := root.fields()
         for field := fields.next() {
-            keys_seen += 1
+            if keys_seen < 100 {
+                keys_seen += 1
+            }
             if field.key.equals("arr") {
-                assert(field.value.count() == 3)
+                test assert(field.value.count() == 3)
             }
         }
-        assert(keys_seen == 4)
+        test assert(keys_seen == 4)
     }
 }
 
@@ -300,48 +404,75 @@ test "rfc6901 json pointer including tilde escapes" {
         src := `{"foo":["bar","baz"],"":0,"a/b":1,"c%d":2,"e^f":3,"g|h":4,"i\\j":5,"k\"l":6," ":7,"m~n":8,"a\/~":9}`
         mut buf := [64]Node{}
         n := parse_into(src, mut buf)?
-        root := tape_root(src, buf[0..n]) or { panic("root") }
+        root := tape_root(src, buf[0..n]) or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
 
-        p_root := root.pointer("")? or { panic("empty ptr") }
-        assert(p_root.is_object())
+        p_root := root.pointer("")? or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
+        test assert(p_root.is_object())
 
-        p_foo := root.pointer("/foo")? or { panic("/foo") }
-        assert(p_foo.is_array() && p_foo.count() == 2)
+        p_foo := root.pointer("/foo")? or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
+        test assert(p_foo.is_array() && p_foo.count() == 2)
 
-        p_foo0 := root.pointer("/foo/0")? or { panic("/foo/0") }
-        assert(p_foo0.as_str_view()? == "bar")
+        p_foo0 := root.pointer("/foo/0")? or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
+        tv_13 := p_foo0.as_str_view()?
+        test assert(tv_13 == "bar")
 
-        p_empty_key := root.pointer("/")? or { panic("/") }
-        assert(p_empty_key.as_i64()? == 0)
+        p_empty_key := root.pointer("/")? or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
+        tv_14 := p_empty_key.as_i64()?
+        test assert(tv_14 == 0)
 
-        p_ab := root.pointer("/a~1b")? or { panic("/a~1b") }
-        assert(p_ab.as_i64()? == 1)
+        p_ab := root.pointer("/a~1b")? or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
+        tv_15 := p_ab.as_i64()?
+        test assert(tv_15 == 1)
 
-        p_cd := root.pointer("/c%d")? or { panic("/c%d") }
-        assert(p_cd.as_i64()? == 2)
+        p_cd := root.pointer("/c%d")? or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
+        tv_16 := p_cd.as_i64()?
+        test assert(tv_16 == 2)
 
-        p_space := root.pointer("/ ")? or { panic("/ ") }
-        assert(p_space.as_i64()? == 7)
+        p_space := root.pointer("/ ")? or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
+        tv_17 := p_space.as_i64()?
+        test assert(tv_17 == 7)
 
-        p_tilde := root.pointer("/m~0n")? or { panic("/m~0n") }
-        assert(p_tilde.as_i64()? == 8)
+        p_tilde := root.pointer("/m~0n")? or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
+        tv_18 := p_tilde.as_i64()?
+        test assert(tv_18 == 8)
 
         // Both JSON-escaped key (`a\/~`) and pointer-escaped segment (`a~1~0`)
-        p_both := root.pointer("/a~1~0")? or { panic("/a~1~0") }
-        assert(p_both.as_i64()? == 9)
+        p_both := root.pointer("/a~1~0")? or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
+        tv_19 := p_both.as_i64()?
+        test assert(tv_19 == 9)
 
         // Leading zero array index must not match
         p01 := root.pointer("/foo/01")?
         pdash := root.pointer("/foo/-")?
         pmiss := root.pointer("/missing")?
-        assert(p01 == None)
-        assert(pdash == None)
-        assert(pmiss == None)
+        test assert(p01 == None)
+        test assert(pdash == None)
+        test assert(pmiss == None)
 
         // Invalid pointer syntax
-        assert_ptr_err(root.pointer("foo"), .InvalidPointer)
-        assert_ptr_err(root.pointer("/a~2b"), .InvalidPointer)
-        assert_ptr_err(root.pointer("/a~"), .InvalidPointer)
+        assert_ptr_err(root.pointer("foo"), .InvalidPointer)?
+        assert_ptr_err(root.pointer("/a~2b"), .InvalidPointer)?
+        assert_ptr_err(root.pointer("/a~"), .InvalidPointer)?
     }
 }
 
@@ -350,7 +481,7 @@ test "streaming pull Reader under Alloc.none" {
         src := `{"id": 7, "unused": [1, {"nested": [true, null, "skip"]}, 2], "scores": [10, 20.5], "ok": false, "tag": "a\nb"}`
         mut r := Reader.new(src)
         k0 := r.peek()?
-        assert(k0 == .Object)
+        test assert(k0 == .Object)
         r.begin_object()?
 
         mut id := i64(0)
@@ -358,7 +489,7 @@ test "streaming pull Reader under Alloc.none" {
         mut score_sum := 0.0
         mut tag_matched := false
 
-        for {
+        for _ in 0..32 {
             key := r.next_key()? or { break }
             if key.equals("id") {
                 id = r.read_i64()?
@@ -366,7 +497,10 @@ test "streaming pull Reader under Alloc.none" {
                 ok = r.read_bool()?
             } else if key.equals("scores") {
                 r.begin_array()?
-                for r.next_element()? {
+                for _ in 0..32 {
+                    if !r.next_element()? {
+                        break
+                    }
                     score_sum += r.read_f64()?
                 }
             } else if key.equals("tag") {
@@ -396,7 +530,7 @@ test "depth limits and iterative stack safety" {
     }
     validate(valid_deep)?
     doc := parse(valid_deep)?
-    assert(doc.node_count() == 1024)
+    test assert(doc.node_count() == 1024)
 
     // 1025 nested arrays must fail cleanly with DepthLimit
     mut too_deep := [2050]u8{}
@@ -406,13 +540,13 @@ test "depth limits and iterative stack safety" {
         too_deep[2049 - j] = ']'
         j += 1
     }
-    assert_void_err(validate(too_deep), .DepthLimit)
-    assert_err_kind(parse(too_deep), .DepthLimit)
+    assert_void_err(validate(too_deep), .DepthLimit)?
+    assert_err_kind(parse(too_deep), .DepthLimit)?
 
     // Custom depth limit = 3
     validate_with_depth("[[[]]]", 3)?
-    assert_void_err(validate_with_depth("[[[[]]]]", 3), .DepthLimit)
-    assert_err_kind(parse_with_depth("[[[[]]]]", 3), .DepthLimit)
+    assert_void_err(validate_with_depth("[[[[]]]]", 3), .DepthLimit)?
+    assert_err_kind(parse_with_depth("[[[[]]]]", 3), .DepthLimit)?
 }
 
 test "oom error handling and arena allocation" {
@@ -421,7 +555,7 @@ test "oom error handling and arena allocation" {
     // Under a tiny memory limit, parse returns OutOfMemory instead of trapping
     mut lim := mem.Limit.new(16)
     with Alloc = lim.alloc() {
-        assert_err_kind(parse(src), .OutOfMemory)
+        assert_err_kind(parse(src), .OutOfMemory)?
     }
 
     // Works cleanly inside a scratch Arena
@@ -430,13 +564,18 @@ test "oom error handling and arena allocation" {
     with Alloc = arena.alloc() {
         doc := parse(src)?
         root := doc.root(src)
-        arr := root.get("a") or { panic("a") }
+        arr := root.get("a") or {
+            return Err(Error.at(.TypeMismatch, 0))
+        }
         mut elems := arr.elements()
         for e := elems.next() {
-            sum += e.as_i64()?
+            n := e.as_i64()?
+            if n >= 0 && n <= 100 && sum <= 1000 {
+                sum += n
+            }
         }
     }
-    assert(sum == 15)
+    test assert(sum == 15)
 }
 
 test "error line_col and formatting" {
@@ -449,14 +588,16 @@ test "error line_col and formatting" {
 }`
     switch parse(src) {
         case Ok(_):
-            panic("expected parse error")
+            test assert(false)
         case Err(e):
-            assert(e.kind == .UnexpectedByte)
+            test assert(e.kind == .UnexpectedByte)
+            test assert(e.line == 5 && e.col == 5)
+            test assert(e.message() == "unexpected byte")
             lc := e.line_col(src)
-            assert(lc.line == 5 && lc.col == 5)
+            test assert(lc.line == 5 && lc.col == 5)
             // Verify custom fmt.Writer implementation via print/interpolation
             msg := "{e}"
-            assert(msg.starts_with("json: unexpected byte at byte "))
+            test assert(msg.starts_with("json: unexpected byte at 5:5 (byte "))
     }
 }
 
@@ -466,80 +607,74 @@ test "O(1) ObjectIndex with duplicate key handling and escaped keys" {
     root := doc.root(src)
 
     idx := root.index()?
-    assert(!idx.is_empty() && idx.len() == 3)
-    assert(idx.contains("a") && idx.contains("b") && idx.contains("esc") && !idx.contains("missing"))
+    test assert(!idx.is_empty() && idx.len() == 3)
+    test assert(idx.contains("a") && idx.contains("b") && idx.contains("esc") && !idx.contains("missing"))
 
     // Last duplicate key wins in `index()`
-    va := idx.get(root, "a") or { panic("a") }
-    assert(va.as_i64()? == 42)
+    va := idx.get(root, "a") or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    tv_20 := va.as_i64()?
+    test assert(tv_20 == 42)
 
-    ve := idx.get(root, "esc") or { panic("esc") }
-    assert(ve.as_str_view()? == "ok")
+    ve := idx.get(root, "esc") or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    tv_21 := ve.as_str_view()?
+    test assert(tv_21 == "ok")
 
-    vb := idx.get(root, "b") or { panic("b") }
-    assert(vb.is_object())
+    vb := idx.get(root, "b") or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    test assert(vb.is_object())
 
     // `index_unique()` rejects duplicate keys
-    assert_err_kind(root.index_unique(), .DuplicateKey)
+    assert_err_kind(root.index_unique(), .DuplicateKey)?
 
     // Non-object returns TypeMismatch
-    assert_err_kind(va.index(), .TypeMismatch)
+    assert_err_kind(va.index(), .TypeMismatch)?
 }
 
-test "owned Dom tree with insertion-ordered Map, arrays, numbers, and OOM" {
+test "owned Dom tree with insertion-ordered fields, arrays, numbers, and OOM" {
     src := `{"z": 1, "a": [null, true, -5, 18446744073709551615, 2.5, "hi\n!"], "m": {"k": "v"}}`
     dom := parse_dom(src)?
-    assert(dom.len() == 3)
+    test assert(dom.len() == 3)
+    test assert(dom.is_object())
 
-    switch dom {
-        case .Object(fields):
-            // Insertion order preserved: z, a, m
-            mut order := 0
-            for k, _ in fields {
-                if order == 0 {
-                    test assert(k == "z")
-                } else if order == 1 {
-                    test assert(k == "a")
-                } else if order == 2 {
-                    test assert(k == "m")
-                }
-                order += 1
-            }
-            test assert(order == 3)
+    // Insertion order preserved: z, a, m
+    dom_keys := dom_keys_csv(dom)?
+    test assert(dom_keys == "z,a,m")
+    vz := dom_get_req(dom, "z")?
+    test assert(vz.is_int())
+    test assert(vz.as_i64() == 1)
+    test assert(vz.as_u64() == u64(1))
+    test assert(vz.as_f64() == 1.0)
 
-            if vz := fields.get("z") {
-                test assert(vz.as_i64() == 1)
-                test assert(vz.as_u64() == u64(1))
-                test assert(vz.as_f64() == 1.0)
-            } else {
-                panic("missing z")
-            }
+    va := dom_get_req(dom, "a")?
+    test assert(va.as_array() != None && va.len() == 6)
+    test assert(dom_at_req(va, 0)?.is_null())
+    test assert(dom_at_req(va, 1)?.as_bool() == true)
+    a2 := dom_at_req(va, 2)?
+    test assert(a2.is_int() && a2.as_i64() == -5 && a2.as_u64() == Option[u64](None))
+    // Out-of-i64-range integer becomes Float(f64)
+    a3 := dom_at_req(va, 3)?
+    test assert(a3.is_float() && a3.as_i64() == Option[i64](None) && a3.as_f64() != None)
+    a4 := dom_at_req(va, 4)?
+    test assert(a4.is_float() && a4.as_f64() == 2.5)
+    test assert(dom_at_req(va, 5)?.as_str() == "hi\n!")
+    test assert(dom_get_req(dom, "m")?.as_object() != None)
 
-            if va := fields.get("a") {
-                test assert(va.len() == 6)
-                switch va {
-                    case .Array(items):
-                        test assert(items[0].is_null())
-                        test assert(items[1].as_bool() == true)
-                        test assert(items[2].as_i64() == -5)
-                        test assert(items[2].as_u64() == None)
-                        test assert(items[3].as_u64() == u64(18446744073709551615))
-                        test assert(items[4].as_f64() == 2.5)
-                        test assert(items[5].as_str() == "hi\n!")
-                    default:
-                        panic("expected array")
-                }
-            } else {
-                panic("missing a")
-            }
-        default:
-            panic("expected object")
-    }
+    // Duplicate keys in Dom: last value wins while preserving insertion slot
+    dup := parse_dom(`{"k": 1, "other": 2, "k": 3}`)?
+    dup_keys := dom_keys_csv(dup)?
+    test assert(dup_keys == "k,other")
+    test assert(dom_get_req(dup, "k")?.as_i64() == 3)
+    test assert(dom_get_req(dup, "other")?.as_i64() == 2)
 
     // OOM safety under tiny mem.Limit
     mut lim := mem.Limit.new(24)
     with Alloc = lim.alloc() {
-        assert_err_kind(parse_dom(src), .OutOfMemory)
+        assert_err_kind(parse_dom(src), .OutOfMemory)?
     }
 }
 
@@ -559,7 +694,7 @@ test "null-propagating field/elem chaining and Value/Dom formatting" {
     test assert(primary.exists() && primary_view == "us-west")
     test assert(!missing.exists() && missing.is_null())
     test assert(explicit_null.exists() && explicit_null.is_null())
-    assert_err_kind(missing.as_i64(), .TypeMismatch)
+    assert_err_kind(missing.as_i64(), .TypeMismatch)?
 
     // Value.format prints unquoted UTF-8 strings and JSON text for scalars/containers
     s1 := "{svc}:{port}@{primary}"
@@ -574,4 +709,368 @@ test "null-propagating field/elem chaining and Value/Dom formatting" {
     dom := parse_dom(`{"ok":true,"n":42,"arr":["a\"b",null]}`)?
     s4 := "{dom}"
     test assert(s4 == `{"ok":true,"n":42,"arr":["a\"b",null]}`)
+}
+
+test "exact Int(i64) vs Float(f64) boundaries and typed accessors" {
+    src := `{
+        "i64_min": -9223372036854775808,
+        "i64_max": 9223372036854775807,
+        "snowflake_id": 9007199254740993,
+        "timestamp_ns": 1734418423987654321,
+        "zero_int": 0,
+        "neg_zero_int": -0,
+        "over_i64_max": 9223372036854775808,
+        "under_i64_min": -9223372036854775809,
+        "float_dot": 1.0,
+        "float_exp": 1e5,
+        "float_neg_exp": -2.5E-3
+    }`
+
+    doc := parse(src)?
+    root := doc.root(src)
+    f_min := root.field("i64_min")
+    f_max := root.field("i64_max")
+    f_id := root.field("snowflake_id")
+    f_over := root.field("over_i64_max")
+    f_under := root.field("under_i64_min")
+    f_dot := root.field("float_dot")
+    f_exp := root.field("float_exp")
+    test assert(f_min.is_int())
+    test assert(f_max.is_int())
+    test assert(f_id.is_int())
+    test assert(f_over.is_float())
+    test assert(f_under.is_float())
+    test assert(f_dot.is_float())
+    test assert(f_exp.is_float())
+
+    dom := parse_dom(src)?
+    test assert(dom.len() == 11)
+    // i64.MIN
+    d_min := dom_get_req(dom, "i64_min")?
+    test assert(d_min.is_int() && !d_min.is_float() && d_min.as_i64() == i64.MIN && d_min.as_f64() != None)
+    // i64.MAX
+    d_max := dom_get_req(dom, "i64_max")?
+    test assert(d_max.is_int() && d_max.as_i64() == i64(9223372036854775807))
+    // 2^53 + 1: exact in i64, would lose precision in f64
+    d_id := dom_get_req(dom, "snowflake_id")?
+    test assert(d_id.is_int() && d_id.as_i64() == i64(9007199254740993) && d_id.as_f64() != None)
+    // 64-bit nanosecond timestamp
+    d_ts := dom_get_req(dom, "timestamp_ns")?
+    test assert(d_ts.is_int() && d_ts.as_i64() == i64(1734418423987654321))
+    d_z := dom_get_req(dom, "zero_int")?
+    test assert(d_z.as_i64() == i64(0) && d_z.as_f64() == 0.0)
+    test assert(dom_get_req(dom, "neg_zero_int")?.as_i64() == i64(0))
+    // Out-of-i64-range integers become Float(f64)
+    d_op := dom_get_req(dom, "over_i64_max")?
+    test assert(d_op.is_float() && !d_op.is_int() && d_op.as_i64() == None && d_op.as_f64() != None)
+    d_on := dom_get_req(dom, "under_i64_min")?
+    test assert(d_on.is_float() && d_on.as_i64() == None && d_on.as_f64() != None)
+    // Explicit float tokens stay Float(f64)
+    d_f1 := dom_get_req(dom, "float_dot")?
+    test assert(d_f1.is_float() && d_f1.as_i64() == None && d_f1.as_f64() == 1.0)
+    d_f2 := dom_get_req(dom, "float_exp")?
+    test assert(d_f2.is_float() && d_f2.as_i64() == None && d_f2.as_f64() == 100000.0)
+    d_f3 := dom_get_req(dom, "float_neg_exp")?
+    test assert(d_f3.is_float() && d_f3.as_f64() == -0.0025)
+}
+
+test "UTF-16 surrogate pair boundaries and all RFC 8259 escape sequences" {
+    // Min supplementary U+10000 (\uD800\uDC00) and max U+10FFFF (\uDBFF\uDFFF)
+    src := `["\uD800\uDC00", "\uDBFF\uDFFF", "\uD83D\uDE00", "\uD834\uDD1E", "\"\\\/\b\f\n\r\t\u0000\u001f"]`
+    dom := parse_dom(src)?
+    test assert(dom.len() == 5)
+    d0 := dom_at_req(dom, 0)?
+    s0 := d0.as_str() or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    b0 := []u8(s0)
+    // U+10000 in UTF-8: F0 90 80 80
+    exp0 := [u8(0xF0), u8(0x90), u8(0x80), u8(0x80)]
+    test assert(bytes_eq(b0, exp0))
+
+    d1 := dom_at_req(dom, 1)?
+    s1 := d1.as_str() or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    b1 := []u8(s1)
+    // U+10FFFF in UTF-8: F4 8F BF BF
+    exp1 := [u8(0xF4), u8(0x8F), u8(0xBF), u8(0xBF)]
+    test assert(bytes_eq(b1, exp1))
+
+    test assert(dom_at_req(dom, 2)?.as_str() == "😀")
+    test assert(dom_at_req(dom, 3)?.as_str() == "𝄞")
+
+    d4 := dom_at_req(dom, 4)?
+    s4 := d4.as_str() or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    b4 := []u8(s4)
+    expected := [u8('"'), u8('\\'), u8('/'), u8(0x08), u8(0x0C), u8('\n'), u8('\r'), u8('\t'), u8(0x00), u8(0x1F)]
+    test assert(bytes_eq(b4, expected))
+
+    // Unpaired and reversed surrogates must fail with LoneSurrogate
+    assert_invalid(`"\uD800"`, .LoneSurrogate)?
+    assert_invalid(`"\uDBFF"`, .LoneSurrogate)?
+    assert_invalid(`"\uDC00"`, .LoneSurrogate)?
+    assert_invalid(`"\uDFFF"`, .LoneSurrogate)?
+    assert_invalid(`"\uDC00\uD800"`, .LoneSurrogate)?
+    assert_invalid(`"\uD83D\u0041"`, .LoneSurrogate)?
+}
+
+test "exact line, col, offset, and message diagnostics on malformed multi-line JSON" {
+    // 1. Trailing comma in array (line 4, col 3)
+    s_comma := `{
+  "a": [
+    1,
+  ]
+}`
+    switch parse(s_comma) {
+        case Ok(_):
+            test assert(false)
+        case Err(e):
+            test assert(e.kind == .UnexpectedByte)
+            test assert(e.line == 4 && e.col == 3)
+            test assert(e.message() == "unexpected byte")
+    }
+
+    // 2. Leading zero (line 2, col 9)
+    s_zero := `{
+  "n": 01
+}`
+    switch parse(s_zero) {
+        case Ok(_):
+            test assert(false)
+        case Err(e):
+            test assert(e.kind == .UnexpectedByte)
+            test assert(e.line == 2 && e.col == 9)
+            test assert(e.message() == "unexpected byte")
+    }
+
+    // 3. Unescaped control character 0x09 tab inside string (line 2, col 10)
+    mut s_ctrl := [..]u8{}
+    s_ctrl.try_append(`{
+  "s": "a`) or _ {
+        return Err(Error.at(.OutOfMemory, 0))
+    }
+    s_ctrl.try_push(0x09) or _ {
+        return Err(Error.at(.OutOfMemory, 0))
+    }
+    s_ctrl.try_append(`b"
+}`) or _ {
+        return Err(Error.at(.OutOfMemory, 0))
+    }
+    switch parse(s_ctrl) {
+        case Ok(_):
+            test assert(false)
+        case Err(e):
+            test assert(e.kind == .UnescapedControl)
+            test assert(e.line == 2 && e.col == 10)
+            test assert(e.message() == "unescaped control character in string")
+    }
+
+    // 4. Bad \uXXXX escape (line 2, col 4)
+    s_bad_u := `[
+  "\u123G"
+]`
+    switch parse(s_bad_u) {
+        case Ok(_):
+            test assert(false)
+        case Err(e):
+            test assert(e.kind == .InvalidUnicodeEscape)
+            test assert(e.line == 2 && e.col == 6)
+            test assert(e.message() == "invalid \\uXXXX escape")
+    }
+
+    // 5. Unpaired UTF-16 surrogate (line 2, col 4)
+    s_surr := `[
+  "\uD800"
+]`
+    switch parse(s_surr) {
+        case Ok(_):
+            test assert(false)
+        case Err(e):
+            test assert(e.kind == .LoneSurrogate)
+            test assert(e.line == 2 && e.col == 4)
+            test assert(e.message() == "unpaired UTF-16 surrogate escape")
+    }
+
+    // 6. Trailing garbage (line 3, col 3)
+    s_trail := `{
+  "ok": true
+} garbage`
+    switch parse(s_trail) {
+        case Ok(_):
+            test assert(false)
+        case Err(e):
+            test assert(e.kind == .TrailingData)
+            test assert(e.line == 3 && e.col == 3)
+            test assert(e.message() == "trailing data after JSON value")
+    }
+
+    // 7. Depth limit exceeded (line 1, col 5 for max_depth=4)
+    s_depth := "[[[[[]]]]]"
+    switch parse_dom_with_depth(s_depth, 4) {
+        case Ok(_):
+            test assert(false)
+        case Err(e):
+            test assert(e.kind == .DepthLimit)
+            test assert(e.line == 1 && e.col == 5)
+            test assert(e.message() == "maximum nesting depth exceeded")
+    }
+}
+
+test "compact, pretty, sorted serialization and round-trip fidelity" {
+    src := `{"z":9007199254740993,"a":1.0,"b":[null,true,false,-9223372036854775808,9223372036854775807,0.0,-2.5],"s":"a\"b\\c\b\f\n\r\t\u0000\u001f😀"}`
+    dom := parse_dom(src)?
+
+    // Compact single-line output (ideal for NDJSON)
+    compact := encode(dom)?
+    test assert(!compact.contains("\n"))
+    rt_compact := parse_dom(compact)?
+    rt_keys := dom_keys_csv(rt_compact)?
+    test assert(rt_keys == "z,a,b,s")
+    rt_z := dom_get_req(rt_compact, "z")?
+    test assert(rt_z.is_int() && rt_z.as_i64() == i64(9007199254740993))
+    // Float 1.0 must survive round-trip as Float, NOT Int
+    rt_a := dom_get_req(rt_compact, "a")?
+    test assert(rt_a.is_float() && rt_a.as_f64() == 1.0)
+    rt_arr := dom_get_req(rt_compact, "b")?
+    test assert(rt_arr.len() == 7)
+    test assert(dom_at_req(rt_arr, 0)?.is_null())
+    test assert(dom_at_req(rt_arr, 1)?.as_bool() == true)
+    test assert(dom_at_req(rt_arr, 2)?.as_bool() == false)
+    rt_e3 := dom_at_req(rt_arr, 3)?
+    test assert(rt_e3.is_int() && rt_e3.as_i64() == i64.MIN)
+    rt_e4 := dom_at_req(rt_arr, 4)?
+    test assert(rt_e4.is_int() && rt_e4.as_i64() == i64(9223372036854775807))
+    rt_e5 := dom_at_req(rt_arr, 5)?
+    test assert(rt_e5.is_float() && rt_e5.as_f64() == 0.0)
+    rt_e6 := dom_at_req(rt_arr, 6)?
+    test assert(rt_e6.is_float() && rt_e6.as_f64() == -2.5)
+    // Escaped control chars + emoji survive round-trip byte-for-byte
+    orig_s := dom.try_get("s")?
+    rt_s := rt_compact.try_get("s")?
+    if os := orig_s {
+        if rs := rt_s {
+            test assert(os.as_str() == rs.as_str())
+        } else {
+            test assert(false)
+        }
+    } else {
+        test assert(false)
+    }
+
+    // Sorted keys (compact and pretty)
+    small := parse_dom(`{"c":3,"a":1,"b":{"y":2,"x":1}}`)?
+    sorted_compact := encode_sorted(small)?
+    test assert(sorted_compact == `{"a":1,"b":{"x":1,"y":2},"c":3}`)
+
+    pretty_sorted := encode_pretty_sorted(small, 2)?
+    want_pretty := `{
+  "a": 1,
+  "b": {
+    "x": 1,
+    "y": 2
+  },
+  "c": 3
+}`
+    test assert(pretty_sorted == want_pretty)
+
+    // Pretty round-trip fidelity
+    pretty_full := encode_pretty(dom, 2)?
+    rt_pretty := parse_dom(pretty_full)?
+    rt_pretty_enc := encode(rt_pretty)?
+    test assert(rt_pretty_enc == compact)
+
+    // Direct tape Value encoding
+    doc := parse(src)?
+    root := doc.root(src)
+    from_val := encode_value(root)?
+    test assert(from_val == compact)
+    pretty_val := encode_value_pretty(root, 2)?
+    pretty_val_dom := parse_dom(pretty_val)?
+    pretty_val_enc := encode(pretty_val_dom)?
+    test assert(pretty_val_enc == compact)
+}
+
+test "streaming Writer direct emission, RFC 8259 control escaping, NaN/Inf, and OOM" {
+    // Compact streaming emission without building a Dom
+    mut w := Writer.new()
+    w.begin_object()?
+    w.field_string("event", "login")?
+    w.field_i64("user_id", 9007199254740993)?
+    w.field_f64("latency_ms", 1.0)?
+    w.field_bool("ok", true)?
+    w.field_null("err")?
+    w.write_key("tags")?
+    w.begin_array()?
+    w.write_string("auth")?
+    w.write_string("v2")?
+    w.end_array()?
+    w.end_object()?
+    ndjson := w.finish()
+    test assert(ndjson == `{"event":"login","user_id":9007199254740993,"latency_ms":1.0,"ok":true,"err":null,"tags":["auth","v2"]}`)
+    validate(ndjson)?
+
+    // Pretty streaming emission
+    mut pw := Writer.with_indent(2)
+    pw.begin_object()?
+    pw.field_i64("id", 42)?
+    pw.write_key("empty_arr")?
+    pw.begin_array()?
+    pw.end_array()?
+    pw.end_object()?
+    want_pw := `{
+  "id": 42,
+  "empty_arr": []
+}`
+    got_pw := pw.finish()
+    test assert(got_pw == want_pw)
+
+    // Strict RFC 8259 control char escaping for all 0x00..=0x1F plus quotes and backslash
+    mut ctrl := [..]u8{}
+    mut b := 0
+    for b < 32 {
+        ctrl.try_push(u8(b)) or _ {
+            return Err(Error.at(.OutOfMemory, 0))
+        }
+        b += 1
+    }
+    ctrl.try_push('"') or _ {
+        return Err(Error.at(.OutOfMemory, 0))
+    }
+    ctrl.try_push('\\') or _ {
+        return Err(Error.at(.OutOfMemory, 0))
+    }
+    mut cw := Writer.new()
+    cw.write_string(ctrl.raw_str())?
+    escaped := cw.finish()
+    test assert(escaped.contains(`\u0000`))
+    test assert(escaped.contains(`\b`))
+    test assert(escaped.contains(`\t`))
+    test assert(escaped.contains(`\n`))
+    test assert(escaped.contains(`\f`))
+    test assert(escaped.contains(`\r`))
+    test assert(escaped.contains(`\u001f`))
+    test assert(escaped.contains(`\"`))
+    test assert(escaped.contains(`\\`))
+    // Round-trip escaped control string
+    rt_ctrl := parse_dom(escaped)?
+    rt_str := rt_ctrl.as_str() or {
+        return Err(Error.at(.TypeMismatch, 0))
+    }
+    test assert([]u8(rt_str).len == 34)
+
+    // Non-finite floats (NaN, Inf) must be rejected per RFC 8259
+    mut fw := Writer.new()
+    assert_void_err(fw.write_f64(f64.NAN), .InvalidNumber)?
+    assert_void_err(fw.write_f64(f64.INF), .InvalidNumber)?
+    assert_void_err(fw.write_f64(-f64.INF), .InvalidNumber)?
+
+    // OOM safety under tiny mem.Limit
+    mut lim := mem.Limit.new(8)
+    with Alloc = lim.alloc() {
+        mut ow := Writer.new()
+        assert_void_err(ow.write_string("this string is definitely longer than 8 bytes"), .OutOfMemory)?
+    }
 }

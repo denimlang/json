@@ -3,5 +3,5 @@ name = "json"
 version = "0.1.0"
 
 [checks]
-unproved = "runtime"
+unproved = "error"
 oom = "error"
